@@ -1,0 +1,17 @@
+{
+  "name": "@maxqdb/cli",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "bin": {
+    "maxq-agent": "cli/cli.mjs"
+  },
+  "dependencies": {
+    "@inquirer/password": "^6.0.0",
+    "zod": "^4.6.7"
+  },
+  "version": "0.1.0",
+  "license": "UNLICENSED"
+}
