@@ -1,0 +1,43 @@
+[Unit]
+Description=MaxQ hosted MCP
+After=network.target maxq-api.service
+
+[Service]
+User=maxq-mcp
+Group=maxq-mcp
+WorkingDirectory=/opt/maxq/mcp
+ExecStart=/usr/bin/node hosted/server.mjs
+Environment=NODE_ENV=production
+Environment=PORT=3001
+Environment=MAXQ_MCP_ORIGIN=https://mcp.maxquery.dev
+Environment=BASE_URL=https://app.maxquery.dev
+Environment=MAXQ_URL=http://127.0.0.1:8080
+Environment=MAXQ_MCP_DB=/var/lib/maxq/mcp/grants.sqlite
+Environment=MAXQ_MCP_SOCKET=/run/maxq-mcp/consent.sock
+LoadCredential=grant-key:/etc/maxq/mcp-grant-key
+RuntimeDirectory=maxq-mcp
+RuntimeDirectoryMode=0750
+StateDirectory=maxq/mcp
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=256M
+TasksMax=64
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

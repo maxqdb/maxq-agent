@@ -1,0 +1,215 @@
+// Run against the dashboard release and a disposable local MaxQ server.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { auth } from '@modelcontextprotocol/sdk/client/auth.js';
+import { createHosted } from '../hosted/server.mjs';
+import { record, step } from './records.mjs';
+
+const dir = resolve(process.env.MAXQ_DASHBOARD_DIR || '../maxq/site/dashboard');
+const { address, browser, service, signer } = await import(join(dir, 'fixture.mjs'));
+const manual = { redirect: 'manual' };
+const location = response => response.headers.get('location');
+
+test('hosted MCP through dashboard consent, refresh and revocation', async t => {
+  const srv = await service();
+  t.after(srv.close);
+  const port = await address();
+  const origin = 'http://127.0.0.1:' + port;
+  const resource = new URL('/mcp', origin);
+  const socket = '/tmp/maxq-' + randomUUID() + '.sock';
+  let now = Math.floor(Date.now() / 1000);
+  const options = { origin, dashboard: srv.env.BASE_URL, api: srv.env.MAXQ_URL,
+    database: join(srv.root, 'oauth.sqlite'), encryptionKey: randomBytes(32), clock: () => now };
+  async function start() {
+    const hosted = createHosted(options);
+    const bridge = hosted.bridge.listen(socket);
+    const server = hosted.app.listen(port, '127.0.0.1');
+    await Promise.all([once(server, 'listening'), once(bridge, 'listening')]);
+    return async () => {
+      await Promise.all([server, bridge].map(s => new Promise(resolve => s.close(resolve))));
+      hosted.close();
+    };
+  }
+  let stop = await start();
+  t.after(() => stop());
+  const release = join(srv.root, 'release');
+  execFileSync(process.execPath, ['build.mjs', release], { cwd: dir });
+  Object.assign(process.env, srv.env, { MAXQ_MCP_SOCKET: socket });
+  const { handle } = await import(join(release, 'dashboard/server.mjs'));
+  const dashboard = createServer((req,res) => handle(req,res).catch(e => {
+    res.writeHead(e.status || 500).end();
+  })).listen(0, '127.0.0.1');
+  await once(dashboard, 'listening');
+  t.after(() => dashboard.close());
+  const b = browser(() => 'http://127.0.0.1:' + dashboard.address().port, srv.env.BASE_URL);
+  const guide = await (await b.request('/agent.md')).text();
+  assert.match(guide, /https:\/\/mcp\.maxquery\.dev\/mcp/);
+  assert.doesNotMatch(guide, /\{\{hosted\}\}/);
+  const google = signer();
+  let nonce, email = 'member@example.invalid';
+  const http = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === 'https://oauth2.googleapis.com/token')
+      return Response.json({ id_token: google.token('test', { nonce, email, email_verified: true }) });
+    if (url === 'https://www.googleapis.com/oauth2/v3/certs') return Response.json({ keys: [google.jwk] });
+    return http(url, init);
+  });
+
+  assert.equal((await fetch(origin + '/consent', { method: 'POST' })).status, 404);
+  const challenge = await fetch(resource, { method: 'POST' });
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.headers.get('www-authenticate'), /oauth-protected-resource\/mcp/);
+  assert.equal((await fetch(resource, { headers: { origin: 'https://other.example.invalid' } })).status, 403);
+  const callback = 'http://127.0.0.1:5050/callback';
+  let info, verifier, tokens, authorization;
+  const provider = {
+    redirectUrl: callback,
+    clientMetadata: { client_name: 'Example', redirect_uris: [callback], token_endpoint_auth_method: 'none',
+      grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] },
+    clientInformation: () => info, saveClientInformation: data => { info = data; },
+    codeVerifier: () => verifier, saveCodeVerifier: data => { verifier = data; },
+    tokens: () => tokens, saveTokens: data => { tokens = data; },
+    redirectToAuthorization: url => { authorization = url; }, state: () => 'client-state',
+  };
+  const params = { serverUrl: resource, resourceMetadataUrl: new URL('/.well-known/oauth-protected-resource/mcp', origin) };
+  async function begin() {
+    tokens = undefined;
+    assert.equal(await auth(provider, params), 'REDIRECT');
+    const to = new URL(location(await fetch(authorization, manual)));
+    assert.equal(to.origin, srv.env.BASE_URL);
+    assert.equal(to.pathname, '/mcp/consent');
+    return to.pathname + to.search;
+  }
+  async function login(path) {
+    const page = new URL(location(await b.request(path)));
+    assert.equal(page.origin, 'https://accounts.google.com');
+    nonce = page.searchParams.get('nonce');
+    return location(await b.request('/auth/google/callback?code=test&state=' + page.searchParams.get('state')));
+  }
+  const register = metadata => fetch(origin + '/register', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(metadata),
+  });
+  for (const redirect of ['https://other.example.invalid/callback', 'http://localhost.example.invalid/cb'])
+    assert.equal((await register({ redirect_uris: [redirect] })).status, 400);
+  const pending = await begin();
+  for (const [name, value, error] of [
+    ['resource', origin + '/other', 'invalid_target'], ['scope', 'write', 'invalid_scope'],
+    ['code_challenge_method', 'plain', 'invalid_request'],
+  ]) {
+    const url = new URL(authorization);
+    url.searchParams.set(name, value);
+    assert.equal(new URL(location(await fetch(url, manual))).searchParams.get('error'), error);
+  }
+  const tokenPost = (path, fields) => fetch(origin + path, { method: 'POST',
+    body: new URLSearchParams({ client_id: info.client_id, ...fields }) });
+  email = 'other@example.invalid';
+  assert.equal(await login(pending), '/login?e=noaccess');
+  email = 'member@example.invalid';
+  assert.equal(await login(pending), pending);
+  assert.match(await (await b.request(pending)).text(), /Create a namespace/);
+  for (const namespace of ['first', 'second'])
+    assert.equal((await b.request('/namespaces', { namespace })).status, 303);
+  const run = '01a27700-0000-7000-8000-0000000000a1';
+  for (const namespace of ['first', 'second']) {
+    const issued = await b.request('/keys', { name: 'fixture', days: '1', target: 'ns:' + namespace, access: 'write' });
+    assert.equal(issued.status, 303);
+    const key = (await (await b.request('/keys')).text()).match(/id="secret">([^<]+)/)[1];
+    await record({ key, url: srv.env.MAXQ_URL }, namespace, run,
+      [step('User', namespace), step('Assistant', 'ok')], { status: 'Succeeded', total_reward: 1 });
+  }
+  async function approve(path, decision = 'allow', namespace = 'first') {
+    const page = await b.request(path);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /127.0.0.1:5050/);
+    const consent = html.match(/name="consent" value="([^"]+)"/)[1];
+    const result = await b.request(path, { decision, consent, namespace });
+    assert.equal(result.status, 303);
+    const to = new URL(location(result));
+    assert.equal(to.searchParams.get('state'), 'client-state');
+    assert.equal(to.origin + to.pathname, callback);
+    return to.searchParams;
+  }
+  assert.equal((await b.request(pending, { decision: 'allow', namespace: 'first' })).status, 403);
+  assert.equal((await approve(pending, 'deny')).get('error'), 'access_denied');
+  assert.equal((await b.request(pending)).status, 410);
+  async function connect(namespace) {
+    const path = await begin();
+    const code = (await approve(path, 'allow', namespace)).get('code');
+    assert.ok(code);
+    const exchange = { grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: callback,
+      resource: resource.href };
+    for (const change of [{ code_verifier: 'a'.repeat(43) }, { resource: origin + '/other' }, { redirect_uri: callback + '2' }])
+      assert.equal((await tokenPost('/token', { ...exchange, ...change })).status, 400);
+    assert.equal(await auth(provider, { ...params, authorizationCode: code }), 'AUTHORIZED');
+    assert.equal(tokens.scope, 'trajectories:read');
+    assert.ok(tokens.refresh_token && tokens.expires_in <= 900);
+    for (const secret of [code, tokens.refresh_token, tokens.access_token])
+      assert.ok(!readFileSync(options.database).includes(secret));
+    return { ...tokens, label: 'mcp-' + path.split('request=')[1].slice(0, 8) };
+  }
+  const first = await connect('first');
+  await stop();
+  stop = await start();
+  const second = await connect('second');
+  async function clientFor(token, namespace) {
+    const client = new Client({ name: 'test', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(resource, {
+      requestInit: { headers: { authorization: 'Bearer ' + token.access_token } },
+    }));
+    t.after(() => client.close());
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input']);
+    assert.ok(tools.every(tool => tool.annotations.readOnlyHint));
+    const call = async (name, args = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert.ok(!result.isError, result.content[0].text);
+      return result.structuredContent;
+    };
+    assert.equal((await call('stats')).run_count, 1);
+    assert.equal((await call('search')).hits[0].run_id, run);
+    assert.equal((await call('replay', { run, step: 0 })).step.text, namespace);
+  }
+  await Promise.all([clientFor(first, 'first'), clientFor(second, 'second')]);
+  const status = async t => (await fetch(resource, { headers: { authorization: 'Bearer ' + t.access_token } })).status;
+  now += 901;
+  assert.equal(await status(first), 401);
+  tokens = first;
+  assert.equal(await auth(provider, params), 'AUTHORIZED');
+  assert.notEqual(tokens.refresh_token, first.refresh_token);
+  await clientFor(tokens, 'first');
+  const replay = await tokenPost('/token', { grant_type: 'refresh_token', refresh_token: first.refresh_token });
+  assert.equal(replay.status, 400);
+  assert.equal(await status(tokens), 401);
+  tokens = second;
+  assert.equal(await auth(provider, params), 'AUTHORIZED');
+  assert.equal((await tokenPost('/revoke', { token: tokens.refresh_token })).status, 200);
+  assert.equal(await status(tokens), 401);
+  const latest = await connect('first');
+  const keys = await (await b.request('/keys')).text();
+  const id = keys.split('</tr>').find(row => row.includes(latest.label)).match(/value="(key_[a-f0-9]+)"/)[1];
+  assert.equal((await b.request('/keys/revoke', { id })).status, 303);
+  assert.equal(await status(latest), 401);
+  const removed = await connect('first');
+  const { spawn } = await import('node:child_process');
+  const admin = (cmd, ...args) => once(spawn(process.execPath, ['admin.mjs', cmd, email, ...args], {
+    cwd: join(release, 'dashboard'), env: { ...process.env, MAXQ_PLATFORM_SECRET: srv.api.MAXQ_PLATFORM_SECRET },
+    stdio: 'inherit',
+  }), 'exit');
+  assert.equal((await admin('remove'))[0], 0);
+  assert.equal(await status(removed), 401);
+  assert.equal((await admin('invite', 'demo'))[0], 0);
+  const expiredPath = await begin();
+  assert.equal(await login(expiredPath), expiredPath);
+  const expired = await connect('first');
+  now += 7 * 86400;
+  assert.equal((await tokenPost('/token', { grant_type: 'refresh_token', refresh_token: expired.refresh_token })).status, 400);
+});

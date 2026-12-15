@@ -8,12 +8,15 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "test:hosted": "node --test integration/hosted.mjs"
   },
   "dependencies": {
     "@inquirer/password": "^6.0.0",
-    "zod": "^4.6.7",
-    "@modelcontextprotocol/sdk": "^1.32.2"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "zod": "^4.6.7"
   },
   "license": "UNLICENSED"
 }
