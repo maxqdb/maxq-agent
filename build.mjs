@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -8,15 +8,19 @@ const dist = join(root, 'dist');
 mkdirSync(dist, { recursive: true });
 const files = {
   cli: ['cli/cli.mjs'],
-  mcp: ['mcp/mcp.mjs', 'mcp/server.mjs', 'skills/maxq/SKILL.md'],
+  mcp: ['mcp/mcp.mjs', 'mcp/server.mjs'],
 };
+// The workspace version is the single release version for both packages.
+const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const targets = process.argv.slice(2);
 for (const name of targets.length ? targets : Object.keys(files)) {
   if (!Object.hasOwn(files, name)) throw new Error('Choose mcp or cli.');
   const dir = mkdtempSync(join(tmpdir(), 'maxq-pack-'));
   try {
-    copyFileSync(join(root, name, 'package.json'), join(dir, 'package.json'));
-    for (const path of ['shared/profile.mjs', 'shared/operations.mjs', ...files[name]]) {
+    const manifest = JSON.parse(readFileSync(join(root, name, 'package.json'), 'utf8'));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, version }, null, 2) + '\n');
+    copyFileSync(join(root, name, 'README.md'), join(dir, 'README.md'));
+    for (const path of ['shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       copyFileSync(join(root, path), join(dir, path));
     }

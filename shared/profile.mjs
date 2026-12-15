@@ -5,15 +5,17 @@ import { join } from 'node:path';
 import { failure, operations, settings, targetSettings } from './operations.mjs';
 
 let executable;
+export const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const usage = (message, code = 'usage') => Object.assign(new Error(message), { code });
 const directory = join(homedir(), '.config', 'maxq');
 function filename(profile) {
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) || ['env', 'connect', 'help'].includes(profile))
-    throw new Error('Choose a unique lowercase profile name.');
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) || ['env', 'connect', 'help', 'skill', 'version'].includes(profile))
+    throw usage('Profile names are lowercase letters, digits, dashes and underscores. Run ' + executable + ' help.');
   return join(directory, profile + '.json');
 }
 
 function loadProfile(file) {
-  if (!existsSync(file)) throw new Error('Unknown profile. Run ' + executable + ' connect first.');
+  if (!existsSync(file)) throw usage('Unknown profile. Run ' + executable + ' connect first, or use the profile env.', 'unknown_profile');
   if (process.platform !== 'win32' && (statSync(file).mode & 0o077))
     throw new Error('Restrict the profile to its owner with chmod 600 before connecting.');
   let data;
@@ -99,22 +101,30 @@ async function connect(args, entry, help) {
 }
 
 
-export async function run(name, invoke, callback, entry) {
+export async function run(name, invoke, callback, entry, extra = {}) {
   executable = name;
   const help = {
     connect: name + ' connect <profile> <origin> <read|write|audit> [namespace]' + (entry ? ' [codex]' : ''),
     renew: name + ' <profile> renew',
     invoke: name + ' ' + invoke,
-    environment: 'Use profile env with MAXQ_URL, MAXQ_API_KEY, MAXQ_MODE and MAXQ_NAMESPACE.',
+    environment: 'Use profile env with MAXQ_URL, MAXQ_API_KEY, MAXQ_MODE (read, write or audit) and MAXQ_NAMESPACE.',
+    ...extra, version,
   };
   async function main([profile, command, ...args]) {
-    if (!profile || ['help', '--help'].includes(profile)) return help;
+    if (!profile || ['help', '--help', '-h'].includes(profile)) return help;
+    if (['version', '--version', '-v'].includes(profile)) return { version };
+    if (profile.startsWith('-')) throw usage('Unknown option. Run ' + name + ' help.');
     if (profile === 'connect') return connect([command, ...args], entry, help);
     if (command === 'renew') {
       if (args.length || profile === 'env') throw new Error(help.renew);
       return renew(profile);
     }
     const env = process.env;
+    if (profile === 'env') {
+      const needed = ['MAXQ_URL', 'MAXQ_API_KEY', ...(env.MAXQ_MODE === 'audit' ? [] : ['MAXQ_NAMESPACE'])];
+      const missing = needed.filter(key => !env[key]);
+      if (missing.length) throw usage('Set ' + missing.join(', ') + '. ' + help.environment, 'missing_environment');
+    }
     const config = profile === 'env' ? settings.parse({
       url: env.MAXQ_URL, key: env.MAXQ_API_KEY, namespace: env.MAXQ_NAMESPACE, mode: env.MAXQ_MODE || 'read',
     }) : loadProfile(filename(profile));

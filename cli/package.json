@@ -1,6 +1,5 @@
 {
   "name": "@maxqdb/cli",
-  "private": true,
   "type": "module",
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
@@ -12,6 +11,16 @@
     "@inquirer/password": "^6.0.0",
     "zod": "^4.6.7"
   },
-  "version": "0.1.0",
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "description": "Command-line client and agent skill for MaxQ trajectories.",
+  "homepage": "https://maxquery.dev",
+  "keywords": [
+    "maxq",
+    "trajectories",
+    "cli"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
 }
