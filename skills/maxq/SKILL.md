@@ -9,7 +9,7 @@ A profile targets one namespace (read or write) or tenant audit access. Use the 
 
 ## Investigate
 
-1. `stats` confirms access and shows how much is stored.
+1. `stats` confirms access, that the namespace exists, and how much is stored. A namespace with no runs reports zeros. `search` and `query` return empty results for a misspelled namespace, so rely on `stats` to tell empty from missing.
 2. `search` lists runs by metadata: `{"status":"Failed","model_id":"...","tool_name":"...","min_reward":0,"tags":{"k":"v"},"limit":5}`. Page with `offset` set to the returned `next_offset`.
 3. `query` answers questions about many runs in one call: counts, groups and conditions on steps.
 4. `replay` with only `run` returns the run and an outline of its steps. Add a zero-based `step` to read one step.

@@ -222,6 +222,19 @@ test('every operation works against maxq-server', { skip }, async t => {
   assert.equal((await call('fork', { run: failed, step: 9, confirm: true })).data.error, 'invalid_step');
   assert.equal((await call('fork', { run: session, step: 0, confirm: true })).data.error, 'atif_run');
 
+  const created = await fetch(server.url + '/v1/control/namespaces', {
+    method: 'POST', headers: { authorization: 'Bearer ' + server.key, 'content-type': 'application/json' },
+    body: JSON.stringify({ namespace: 'empty', tenant_id: 'agent-tests' }),
+  });
+  assert.equal(created.status, 201, await created.text());
+  const empty = cli({ ...env, MAXQ_NAMESPACE: 'empty' }, 'env', 'stats');
+  assert.equal(empty.status, 0);
+  assert.equal(empty.json.run_count, 0);
+  assert.deepEqual(cli({ ...env, MAXQ_NAMESPACE: 'empty' }, 'env', 'search').json, { hits: [], next_offset: null });
+  const ghost = cli({ ...env, MAXQ_NAMESPACE: 'ghost' }, 'env', 'stats').json;
+  assert.equal(ghost.error, 'not_found');
+  assert.match(ghost.message, /Namespace ghost is not registered/);
+
   const audit = { MAXQ_URL: server.url, MAXQ_API_KEY: server.key, MAXQ_MODE: 'audit' };
   assert.equal(cli(audit, 'env', 'usage').json.run_count, 4);
   const records = cli(audit, 'env', 'audit', '{"limit":2}').json.records;
