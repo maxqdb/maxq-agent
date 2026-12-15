@@ -1,6 +1,5 @@
 {
   "name": "@maxqdb/mcp",
-  "private": true,
   "type": "module",
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
@@ -13,6 +12,16 @@
     "zod": "^4.6.7",
     "@modelcontextprotocol/sdk": "^1.32.2"
   },
-  "version": "0.1.0",
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "description": "Local MCP server for MaxQ trajectories, usage and audit logs.",
+  "homepage": "https://maxquery.dev",
+  "keywords": [
+    "maxq",
+    "trajectories",
+    "mcp"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
 }

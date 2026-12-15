@@ -6,9 +6,9 @@ Use a supported Node release (see package.json) and npm. Build only the desired 
 
 | Component | Build | Install |
 | --- | --- | --- |
-| MCP | `npm run build -- mcp` | `npm install -g --ignore-scripts ./dist/maxqdb-mcp-0.1.0.tgz` |
-| CLI | `npm run build -- cli` | `npm install -g --ignore-scripts ./dist/maxqdb-cli-0.1.0.tgz` |
-| Skill | None | Copy `skills/maxq` into your client's skills directory. Preserve any local changes. |
+| MCP | `npm run build -- mcp` | `npm install -g --ignore-scripts ./dist/maxqdb-mcp-VERSION.tgz` |
+| CLI | `npm run build -- cli` | `npm install -g --ignore-scripts ./dist/maxqdb-cli-VERSION.tgz` |
+| Skill | None | Copy `skills/maxq` into your client's skills directory, or run `maxq-agent skill`. Preserve any local changes. |
 
 ## Connect
 
@@ -26,4 +26,12 @@ Use `write` for branching or `audit` without a namespace for tenant usage and au
 
 ## Development
 
-Run `npm ci --ignore-scripts`, then `npm test`. Build both private archives with `npm run build`. Nothing is published.
+Run `npm ci --ignore-scripts`, then `npm test`. The offline tests always run. The server contract runs every operation through both clients against a real server on a temporary local store:
+
+```sh
+MAXQ_SERVER_BIN=/path/to/maxq-server npm test
+```
+
+Set `MAXQ_REQUIRE_SERVER=1` in release checks so a missing binary fails instead of skipping. Run the contract against the server build that production serves before every release: it is the check that catches an operation calling a route the server no longer has.
+
+The version in the root `package.json` is the release version of both packages. `npm run build` writes it into each archive along with the package README in `cli/` or `mcp/` and the skill. Publish the archives from `dist/`.
