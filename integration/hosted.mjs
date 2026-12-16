@@ -137,7 +137,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     return response.structuredContent;
   };
   const exposed = (await projectClient.listTools()).tools;
-  assert.deepEqual(exposed.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input']);
+  assert.deepEqual(exposed.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input', 'usage']);
   assert.ok(exposed.every(t => t.annotations.readOnlyHint && t.inputSchema.properties.namespace));
   assert.equal((await project('stats')).namespace_count, 0);
   assert.equal((await b.request('/namespaces', { namespace: 'first' })).status, 303);
@@ -155,6 +155,14 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     await record({ key, url: srv.env.MAXQ_URL }, namespace, run,
       [step('User', namespace), step('Assistant', 'ok')], { status: 'Succeeded', total_reward: 1 });
   }
+  const totals = await project('usage');
+  assert.deepEqual(Object.keys(totals).sort(), ['counters', 'namespace', 'period']);
+  assert.equal(totals.period, 'cumulative');
+  assert.equal(totals.namespace, null);
+  assert.equal(totals.counters.runs_created, 2);
+  const firstUsage = await project('usage', { namespace: 'first' });
+  assert.equal(firstUsage.namespace, 'first');
+  assert.equal(firstUsage.counters.runs_created, 1);
   const projects = ['first', 'second', 'first'];
   assert.deepEqual(await Promise.all(projects.map(async namespace =>
     (await project('replay', { namespace, run, step: 0 })).step.text)), projects);
@@ -167,7 +175,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     assert.match(html, /30 days of inactivity or 90 days total/);
     const consent = html.match(/name="consent" value="([^"]+)"/)[1];
     if (!namespace) {
-      assert.match(html, /Read-only across all projects/);
+      assert.match(html, /All projects and usage \(read-only\)/);
       assert.doesNotMatch(html, /namespace-picker|name="namespace"/);
     }
     const result = await b.request(path, { decision, consent, ...(namespace ? { namespace } : {}) });
