@@ -185,7 +185,15 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
       assert.ok(!result.isError, result.content[0].text);
       return result.structuredContent;
     };
+    const stepHelp = name => tools.find(t => t.name === name).inputSchema.properties.step.description;
+    assert.match(stepHelp('replay'), /Zero-based/);
+    assert.match(stepHelp('model_input'), /One-based ATIF/);
     assert.equal((await call('stats')).run_count, 1);
+    assert.equal((await call('query', { group: 'status', limit: 0 })).count, 1);
+    assert.deepEqual((await call('search', { status: 'Failed', limit: 5 })).hits, []);
+    const invalid = await client.callTool({ name: 'replay', arguments: { run, step: 99 } });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0].text, /zero-based step from 0 to 1/);
     assert.equal((await call('search')).hits[0].run_id, run);
     assert.equal((await call('replay', { run, step: 0 })).step.text, namespace);
   }

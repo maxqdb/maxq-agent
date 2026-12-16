@@ -61,7 +61,7 @@ export function createHosted(options) {
   requireBearerAuth({ verifier: provider, requiredScopes: [scope], expectedResource: resource,
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resource) }));
   app.post('/mcp', express.json({ limit: '64kb' }), async (req, res) => {
-    const server = createMcpServer(req.auth.config);
+    const server = createMcpServer(req.auth.config, undefined, { hosted: true });
     delete req.auth;
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once('close', () => { server.close().catch(() => {}); });
