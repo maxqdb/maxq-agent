@@ -10,7 +10,10 @@ export const scope = 'trajectories:read';
 const random = () => randomBytes(32).toString('base64url');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => Math.floor(Date.now() / 1000);
-const week = 7 * 86400;
+const idleLimit = 30 * 86400;
+const grantLimit = 90 * 86400;
+const registrationLifetime = grantLimit + 600; // Allow time for consent before the grant starts.
+const accessLifetime = 15 * 60;
 
 function redirectAllowed(value, allowed) {
   if (!URL.canParse(value) || value.length > 512 || /[\\#\s]/.test(value)) return false;
@@ -73,7 +76,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
         redirect_uris: c.redirect_uris, token_endpoint_auth_method: 'none',
         grant_types: ['authorization_code','refresh_token'], response_types: ['code'], scope,
       };
-      run('INSERT INTO clients VALUES(?,?,?)', client.client_id, JSON.stringify(client), clock() + 90 * 86400);
+      run('INSERT INTO clients VALUES(?,?,?)', client.client_id, JSON.stringify(client), clock() + registrationLifetime);
       return client;
     },
     getClient(id) {
@@ -89,7 +92,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
         params.state?.length > 1024) throw new InvalidRequestError('Invalid authorization parameters');
     if (get('SELECT COUNT(*) n FROM pending').n >= 4096) throw new TemporarilyUnavailableError('Try again later');
     const handle = random();
-    run('UPDATE clients SET expires=? WHERE id=?', clock() + 90 * 86400, client.client_id);
+    run('UPDATE clients SET expires=? WHERE id=?', clock() + registrationLifetime, client.client_id);
     run('INSERT INTO pending VALUES(?,?,?,?,?,?)', hash(handle), client.client_id, params.redirectUri,
       params.codeChallenge, params.state ?? null, clock() + 600);
     res.redirect(303, dashboard + '/mcp/consent?request=' + handle);
@@ -97,7 +100,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
 
   // Only reachable via the private dashboard socket. The dashboard owns identity
   // and namespace selection. Never take an API origin or access mode from a client.
-  function consent({ request, decision, namespace, key, keyId, owner }) {
+  function consent({ request, decision, namespace, key, keyId, keyExpires, owner }) {
     if (decision === 'disconnect') {
       run('DELETE FROM grants WHERE id=?', keyId);
       return {};
@@ -120,6 +123,9 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
         return;
       }
       const config = settings.parse({ url: api, key, namespace, mode: 'read' });
+      const issued = clock();
+      if (!Number.isSafeInteger(keyExpires) || keyExpires <= issued) throw invalid();
+      const deadline = Math.min(issued + grantLimit, keyExpires);
       const code = random();
       const iv = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', encryptionKey, iv);
@@ -127,7 +133,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       const data = Buffer.concat([iv, cipher.update(config.key), cipher.final(), cipher.getAuthTag()]);
       run(`INSERT INTO grants(id,client,owner,namespace,audience,sealed,expires,code,redirect,challenge,deadline)
            VALUES(?,?,?,?,?,?,?,?,?,?,?)`, keyId, row.client, hash(owner), namespace, resource.href, data,
-           clock()+60, hash(code), row.redirect, row.challenge, clock()+week-60);
+           Math.min(issued + 60, deadline), hash(code), row.redirect, row.challenge, deadline);
       url.searchParams.set('code',code);
     });
     return { location: url.href };
@@ -146,13 +152,14 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
   }
   function rotate(row) {
     const access = random(), refresh = random();
-    const expires = row.deadline;
-    const ttl = Math.min(900, expires - clock());
+    const issued = clock();
+    const expires = Math.min(row.deadline, issued + idleLimit);
+    const ttl = Math.min(accessLifetime, expires - issued);
     if (ttl <= 0) throw invalid();
     transaction(() => {
       run('INSERT INTO spent VALUES(?,?)', row.refresh ?? row.code, row.id);
       run(`UPDATE grants SET code=NULL,redirect=NULL,challenge=NULL,access=?,access_exp=?,refresh=?,expires=?
-           WHERE id=?`, hash(access), clock()+ttl, hash(refresh), expires, row.id);
+           WHERE id=?`, hash(access), issued + ttl, hash(refresh), expires, row.id);
     });
     return { access_token: access, token_type: 'Bearer', refresh_token: refresh, expires_in: ttl, scope };
   }
@@ -183,6 +190,9 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       cipher.setAuthTag(data.subarray(-16));
       const key = Buffer.concat([cipher.update(data.subarray(12,-16)), cipher.final()]).toString();
       const config = settings.parse({ url: api, namespace: row.namespace, mode: 'read', key });
+      // A successful read near the end of an access token's life counts as activity too.
+      const expires = Math.min(row.deadline, clock() + idleLimit);
+      if (expires > row.expires) run('UPDATE grants SET expires=? WHERE id=?', expires, row.id);
       return { clientId: row.client, scopes: [scope], expiresAt: row.access_exp, resource, config };
     },
   };

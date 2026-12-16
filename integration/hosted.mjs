@@ -53,13 +53,18 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   const guide = await (await b.request('/agent.md')).text();
   assert.match(guide, /https:\/\/mcp\.maxquery\.dev\/mcp/);
   assert.doesNotMatch(guide, /\{\{hosted\}\}/);
+  assert.match(guide, /30 days of inactivity or 90 days total/);
   const google = signer();
-  let nonce, email = 'member@example.invalid';
+  let nonce, ageSession = false, email = 'member@example.invalid';
   const http = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url === 'https://oauth2.googleapis.com/token')
       return Response.json({ id_token: google.token('test', { nonce, email, email_verified: true }) });
     if (url === 'https://www.googleapis.com/oauth2/v3/certs') return Response.json({ keys: [google.jwk] });
+    if (ageSession && url === srv.env.MAXQ_URL + '/v1/control/dashboard/session') {
+      const result = await http(url, init);
+      return Response.json({ ...await result.json(), created: Date.now() - 300001 });
+    }
     return http(url, init);
   });
 
@@ -130,6 +135,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.match(html, /127.0.0.1:5050/);
+    assert.match(html, /30 days of inactivity or 90 days total/);
     const consent = html.match(/name="consent" value="([^"]+)"/)[1];
     const result = await b.request(path, { decision, consent, namespace });
     assert.equal(result.status, 303);
@@ -156,6 +162,11 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
       assert.ok(!readFileSync(options.database).includes(secret));
     return { ...tokens, label: 'mcp-' + path.split('request=')[1].slice(0, 8) };
   }
+  const needsLogin = await begin();
+  ageSession = true;
+  const loginPage = await b.request(needsLogin);
+  ageSession = false;
+  assert.equal(new URL(location(loginPage)).origin, 'https://accounts.google.com');
   const first = await connect('first');
   await stop();
   stop = await start();
@@ -209,7 +220,28 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   assert.equal((await admin('invite', 'demo'))[0], 0);
   const expiredPath = await begin();
   assert.equal(await login(expiredPath), expiredPath);
-  const expired = await connect('first');
-  now += 7 * 86400;
-  assert.equal((await tokenPost('/token', { grant_type: 'refresh_token', refresh_token: expired.refresh_token })).status, 400);
+  // Simulate only the issuer clock. The backing API still issues real, expiring keys.
+  const startTime = now = Math.floor(Date.now() / 1000);
+  const day = 86400;
+  const idle = await connect('first');
+  let active = await connect('second');
+  const refresh = credential => tokenPost('/token', {
+    grant_type: 'refresh_token', refresh_token: credential.refresh_token, resource: resource.href,
+  });
+  now += 600;
+  await clientFor(active, 'second');
+  now = startTime + 30 * day;
+  assert.equal((await refresh(idle)).status, 400);
+  // The read and each refresh move the idle deadline, never the absolute deadline.
+  for (const elapsed of [30 * day + 300, 59 * day, 88 * day, 90 * day - 45]) {
+    now = startTime + elapsed;
+    const response = await refresh(active);
+    assert.equal(response.status, 200);
+    active = await response.json();
+    assert.equal(active.expires_in, Math.min(900, 90 * day - elapsed));
+    await clientFor(active, 'second');
+  }
+  now = startTime + 90 * day;
+  assert.equal(await status(active), 401);
+  assert.equal((await refresh(active)).status, 400);
 });
