@@ -118,10 +118,35 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   email = 'other@example.invalid';
   assert.equal(await login(pending), '/login?e=noaccess');
   email = 'member@example.invalid';
+  const narrow = path => path + '&scope=namespace';
+  const authorizationPath = narrow(await begin());
+  assert.equal(await login(authorizationPath), authorizationPath);
+  ageSession = true;
   assert.equal(await login(pending), pending);
-  assert.match(await (await b.request(pending)).text(), /Create a namespace/);
-  for (const namespace of ['first', 'second'])
-    assert.equal((await b.request('/namespaces', { namespace })).status, 303);
+  ageSession = false;
+  assert.match(await (await b.request(narrow(pending))).text(), /Create a namespace/);
+  const account = await connect(null);
+  const projectClient = new Client({ name: 'projects', version: '1' });
+  t.after(() => projectClient.close());
+  await projectClient.connect(new StreamableHTTPClientTransport(resource, {
+    requestInit: { headers: { authorization: 'Bearer ' + account.access_token } },
+  }));
+  const project = async (name, args = {}) => {
+    const response = await projectClient.callTool({ name, arguments: args });
+    assert.ok(!response.isError, response.content[0].text);
+    return response.structuredContent;
+  };
+  const exposed = (await projectClient.listTools()).tools;
+  assert.deepEqual(exposed.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input']);
+  assert.ok(exposed.every(t => t.annotations.readOnlyHint && t.inputSchema.properties.namespace));
+  assert.equal((await project('stats')).namespace_count, 0);
+  assert.equal((await b.request('/namespaces', { namespace: 'first' })).status, 303);
+  assert.equal((await project('stats')).namespace, 'first');
+  assert.equal((await b.request('/namespaces', { namespace: 'second' })).status, 303);
+  assert.deepEqual((await project('stats')).namespaces, ['first', 'second']);
+  const ambiguous = await projectClient.callTool({ name: 'search', arguments: {} });
+  assert.ok(ambiguous.isError);
+  assert.match(ambiguous.content[0].text, /namespace_required/);
   const run = '01a27700-0000-7000-8000-0000000000a1';
   for (const namespace of ['first', 'second']) {
     const issued = await b.request('/keys', { name: 'fixture', days: '1', target: 'ns:' + namespace, access: 'write' });
@@ -130,14 +155,22 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     await record({ key, url: srv.env.MAXQ_URL }, namespace, run,
       [step('User', namespace), step('Assistant', 'ok')], { status: 'Succeeded', total_reward: 1 });
   }
-  async function approve(path, decision = 'allow', namespace = 'first') {
+  const projects = ['first', 'second', 'first'];
+  assert.deepEqual(await Promise.all(projects.map(async namespace =>
+    (await project('replay', { namespace, run, step: 0 })).step.text)), projects);
+  async function approve(path, decision = 'allow', namespace = null) {
+    if (namespace) path = narrow(path);
     const page = await b.request(path);
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.match(html, /127.0.0.1:5050/);
     assert.match(html, /30 days of inactivity or 90 days total/);
     const consent = html.match(/name="consent" value="([^"]+)"/)[1];
-    const result = await b.request(path, { decision, consent, namespace });
+    if (!namespace) {
+      assert.match(html, /Read-only across all projects/);
+      assert.doesNotMatch(html, /namespace-picker|name="namespace"/);
+    }
+    const result = await b.request(path, { decision, consent, ...(namespace ? { namespace } : {}) });
     assert.equal(result.status, 303);
     const to = new URL(location(result));
     assert.equal(to.searchParams.get('state'), 'client-state');
@@ -171,6 +204,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   await stop();
   stop = await start();
   const second = await connect('second');
+  assert.equal((await project('stats', { namespace: 'second' })).run_count, 1);
   async function clientFor(token, namespace) {
     const client = new Client({ name: 'test', version: '1' });
     await client.connect(new StreamableHTTPClientTransport(resource, {
@@ -180,6 +214,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name), ['stats', 'search', 'query', 'replay', 'model_input']);
     assert.ok(tools.every(tool => tool.annotations.readOnlyHint));
+    assert.ok(tools.every(tool => !tool.inputSchema.properties.namespace));
     const call = async (name, args = {}) => {
       const result = await client.callTool({ name, arguments: args });
       assert.ok(!result.isError, result.content[0].text);

@@ -9,7 +9,7 @@ const field = z.string().min(1).max(256);
 const time = z.string().regex(/^\d{1,20}$/, 'Use decimal Unix nanoseconds as a string.')
   .refine(value => BigInt(value) < 2n ** 64n, 'Use a time below 2^64 nanoseconds.');
 const predicate = z.record(z.string(), z.any());
-const ns = z.string().max(128).regex(/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/)
+export const namespaceId = z.string().max(128).regex(/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/)
   .refine(s => !s.includes('..') && !s.split('/').includes('.'));
 
 export const targetSettings = z.object({
@@ -20,10 +20,15 @@ export const targetSettings = z.object({
       (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)));
   }, 'Use an HTTPS origin or local HTTP origin.'),
   mode: z.enum(['read', 'write', 'audit']),
-  namespace: ns.optional(),
+  namespace: namespaceId.optional(),
 }).refine(v => (v.mode === 'audit') === !v.namespace, 'Specify one namespace for read or write access.');
 
 export const settings = targetSettings.safeExtend({ key: z.string().trim().min(1) });
+
+// Internal to hosted OAuth. Local profiles always require a fixed read namespace.
+export const accountSettings = z.strictObject({
+  url: targetSettings.shape.url, key: settings.shape.key, mode: z.literal('account'),
+});
 
 const uncertainFork = 'Fork outcome unknown. Retry with the same child ID, or search by parent_run_id first.';
 const hints = {

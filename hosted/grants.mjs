@@ -4,7 +4,7 @@ import {
   InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError,
   InvalidTargetError, InvalidTokenError, TemporarilyUnavailableError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import { settings } from '../shared/operations.mjs';
+import { accountSettings, settings } from '../shared/operations.mjs';
 
 export const scope = 'trajectories:read';
 const random = () => randomBytes(32).toString('base64url');
@@ -99,8 +99,8 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
   }
 
   // Only reachable via the private dashboard socket. The dashboard owns identity
-  // and namespace selection. Never take an API origin or access mode from a client.
-  function consent({ request, decision, namespace, key, keyId, keyExpires, owner }) {
+  // and the approved scope. Never take an API origin or access mode from a client.
+  function consent({ request, decision, namespace, account, key, keyId, keyExpires, owner }) {
     if (decision === 'disconnect') {
       run('DELETE FROM grants WHERE id=?', keyId);
       return {};
@@ -122,7 +122,11 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
         url.searchParams.set('error','access_denied');
         return;
       }
-      const config = settings.parse({ url: api, key, namespace, mode: 'read' });
+      // A null scope is accepted only from the explicit account consent flow.
+      if ((account === true) !== (namespace === null)) throw invalid();
+      const config = namespace === null
+        ? accountSettings.parse({ url: api, key, mode: 'account' })
+        : settings.parse({ url: api, key, namespace, mode: 'read' });
       const issued = clock();
       if (!Number.isSafeInteger(keyExpires) || keyExpires <= issued) throw invalid();
       const deadline = Math.min(issued + grantLimit, keyExpires);
@@ -189,7 +193,9 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.namespace, row.audience])));
       cipher.setAuthTag(data.subarray(-16));
       const key = Buffer.concat([cipher.update(data.subarray(12,-16)), cipher.final()]).toString();
-      const config = settings.parse({ url: api, namespace: row.namespace, mode: 'read', key });
+      const config = row.namespace === null
+        ? accountSettings.parse({ url: api, key, mode: 'account' })
+        : settings.parse({ url: api, namespace: row.namespace, mode: 'read', key });
       // A successful read near the end of an access token's life counts as activity too.
       const expires = Math.min(row.deadline, clock() + idleLimit);
       if (expires > row.expires) run('UPDATE grants SET expires=? WHERE id=?', expires, row.id);
