@@ -10,8 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import express from 'express';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { createMcpServer } from '../mcp/server.mjs';
+import { createHostedMcpHandler } from '../mcp/server.mjs';
 import { startServer } from './fixture.mjs';
 import { record, step } from './records.mjs';
 
@@ -39,16 +38,24 @@ for (const client of ['codex', 'claude']) {
     const targets = [];
     const app = express();
     const path = '/' + randomUUID();
+    const handler = await createHostedMcpHandler(() => ({ ...api, mode: 'account' }));
     app.post(path, express.json(), async (req, res) => {
       if (req.body.method === 'tools/call') {
         calls.push(req.body.params.name);
         targets.push(req.body.params.arguments?.namespace);
       }
-      const server = createMcpServer({ ...api, mode: 'account' }, undefined, { hosted: true });
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-      res.once('close', () => server.close().catch(() => {}));
-      await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) for (const item of v) headers.append(k, item);
+        else if (v !== undefined) headers.set(k, v);
+      }
+      const webReq = new Request('http://127.0.0.1' + req.originalUrl, {
+        method: 'POST', headers, body: JSON.stringify(req.body),
+      });
+      const mcpRes = await handler.fetch(webReq, { parsedBody: req.body });
+      res.status(mcpRes.status);
+      mcpRes.headers.forEach((v, k) => res.setHeader(k, v));
+      res.send(Buffer.from(await mcpRes.arrayBuffer()));
     });
     app.all(path, (_req, res) => res.sendStatus(405));
     const listener = app.listen(0, '127.0.0.1');

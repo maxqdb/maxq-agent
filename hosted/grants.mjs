@@ -1,10 +1,15 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError,
-  InvalidTargetError, InvalidTokenError, TemporarilyUnavailableError,
-} from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
 import { accountSettings, settings } from '../shared/operations.mjs';
+
+const InvalidClientMetadataError = msg => new OAuthError(OAuthErrorCode.InvalidClientMetadata, msg);
+const InvalidGrantError = msg => new OAuthError(OAuthErrorCode.InvalidGrant, msg);
+const InvalidRequestError = msg => new OAuthError(OAuthErrorCode.InvalidRequest, msg);
+const InvalidScopeError = msg => new OAuthError(OAuthErrorCode.InvalidScope, msg);
+const InvalidTargetError = msg => new OAuthError(OAuthErrorCode.InvalidTarget, msg);
+const InvalidTokenError = msg => new OAuthError(OAuthErrorCode.InvalidToken, msg);
+const TemporarilyUnavailableError = msg => new OAuthError(OAuthErrorCode.TemporarilyUnavailable, msg);
 
 export const scope = 'trajectories:read';
 const random = () => randomBytes(32).toString('base64url');
@@ -16,15 +21,17 @@ const registrationLifetime = grantLimit + 600; // Allow time for consent before 
 const accessLifetime = 15 * 60;
 
 function redirectAllowed(value, allowed) {
-  if (!URL.canParse(value) || value.length > 512 || /[\\#\s]/.test(value)) return false;
+  if (typeof value !== 'string' || !URL.canParse(value) || value.length > 512 || /[\\#\s]/.test(value)) return false;
   const url = new URL(value);
-  if (url.username || url.password || url.search || url.href !== value) return false;
+  if (url.username || url.password || url.search) return false;
+  const canonical = url.pathname === '/' && !value.endsWith('/') ? url.href.slice(0, -1) : url.href;
+  if (canonical !== value) return false;
   if (url.protocol === 'https:') return allowed.includes(value);
   return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
 }
 
 function checkScope(scopes) {
-  if (scopes?.length && (scopes.length !== 1 || scopes[0] !== scope)) throw new InvalidScopeError('Read access only');
+  if (scopes?.length && (scopes.length !== 1 || scopes[0] !== scope)) throw InvalidScopeError('Read access only');
 }
 
 // One local issuer per store. Raw OAuth credentials never enter SQLite.
@@ -64,13 +71,16 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
   const timer = setInterval(clean, 60000).unref();
   const clientsStore = {
     registerClient(c) {
-      if (c.token_endpoint_auth_method !== 'none' || !c.redirect_uris?.length || c.redirect_uris.length > 8 ||
+      const authMethod = c.token_endpoint_auth_method || 'none';
+      if (!['none', 'client_secret_post', 'client_secret_basic'].includes(authMethod) ||
+          !c.redirect_uris?.length || c.redirect_uris.length > 8 ||
           !c.redirect_uris.every(v => redirectAllowed(v, redirects)) ||
           c.grant_types?.some(t => !['authorization_code','refresh_token'].includes(t)) ||
           c.response_types?.some(t => t !== 'code'))
-        throw new InvalidClientMetadataError('Use a public client and a loopback or approved HTTPS callback');
-      checkScope(c.scope?.split(' '));
-      if (get('SELECT COUNT(*) n FROM clients').n >= 10000) throw new TemporarilyUnavailableError('Registration full');
+        throw InvalidClientMetadataError('Use a public client and a loopback or approved HTTPS callback');
+      const requestedScopes = typeof c.scope === 'string' && c.scope.trim() ? c.scope.trim().split(/\s+/) : undefined;
+      checkScope(requestedScopes);
+      if (get('SELECT COUNT(*) n FROM clients').n >= 10000) throw TemporarilyUnavailableError('Registration full');
       const client = {
         client_id: c.client_id, client_id_issued_at: c.client_id_issued_at,
         redirect_uris: c.redirect_uris, token_endpoint_auth_method: 'none',
@@ -87,10 +97,10 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
 
   function authorize(client, params, res) {
     checkScope(params.scopes);
-    if (params.resource?.href !== resource.href) throw new InvalidTargetError('Specify the MCP resource');
+    if (params.resource && params.resource.href !== resource.href) throw InvalidTargetError('Specify the MCP resource');
     if (!redirectAllowed(params.redirectUri, redirects) || !/^[\w-]{43}$/.test(params.codeChallenge) ||
-        params.state?.length > 1024) throw new InvalidRequestError('Invalid authorization parameters');
-    if (get('SELECT COUNT(*) n FROM pending').n >= 4096) throw new TemporarilyUnavailableError('Try again later');
+        params.state?.length > 1024) throw InvalidRequestError('Invalid authorization parameters');
+    if (get('SELECT COUNT(*) n FROM pending').n >= 4096) throw TemporarilyUnavailableError('Try again later');
     const handle = random();
     run('UPDATE clients SET expires=? WHERE id=?', clock() + registrationLifetime, client.client_id);
     run('INSERT INTO pending VALUES(?,?,?,?,?,?)', hash(handle), client.client_id, params.redirectUri,
@@ -115,7 +125,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     if (!['allow','deny'].includes(decision)) return;
     const url = new URL(row.redirect);
     if (row.state !== null) url.searchParams.set('state', row.state);
-    url.searchParams.set('iss', resource.origin + '/');
+    url.searchParams.set('iss', resource.origin);
     transaction(() => {
       run('DELETE FROM pending WHERE id=?', row.id);
       if (decision === 'deny') {
@@ -143,7 +153,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     return { location: url.href };
   }
 
-  const invalid = () => new InvalidGrantError('Grant expired or unavailable');
+  const invalid = () => InvalidGrantError('Grant expired or unavailable');
   function grant(client, type, token) {
     const digest = hash(token);
     const row = get('SELECT * FROM grants WHERE ' + type + '=? AND client=? AND audience=? AND expires>?',
@@ -173,12 +183,12 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     challengeForAuthorizationCode(client, code) { return grant(client, 'code', code).challenge; },
     exchangeAuthorizationCode(client, code, verifier, redirect, target) {
       const row = grant(client,'code',code);
-      if (redirect !== row.redirect || target?.href !== resource.href) throw invalid();
+      if (redirect !== row.redirect || (target && target.href !== resource.href)) throw invalid();
       return rotate(row);
     },
     exchangeRefreshToken(client, token, scopes, target) {
       checkScope(scopes);
-      if (target && target.href !== resource.href) throw new InvalidTargetError('Unknown resource');
+      if (target && target.href !== resource.href) throw InvalidTargetError('Unknown resource');
       return rotate(grant(client,'refresh',token));
     },
     revokeToken(client, {token}) {
@@ -187,7 +197,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     verifyAccessToken(token) {
       const row = get('SELECT * FROM grants WHERE access=? AND audience=? AND access_exp>? AND expires>?',
         hash(token), resource.href, clock(), clock());
-      if (!row) throw new InvalidTokenError('Reconnect to MaxQ');
+      if (!row) throw InvalidTokenError('Reconnect to MaxQ');
       const data = Buffer.from(row.sealed);
       const cipher = createDecipheriv('aes-256-gcm', encryptionKey, data.subarray(0,12));
       cipher.setAAD(Buffer.from(JSON.stringify([row.id, row.namespace, row.audience])));
@@ -199,7 +209,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       // A successful read near the end of an access token's life counts as activity too.
       const expires = Math.min(row.deadline, clock() + idleLimit);
       if (expires > row.expires) run('UPDATE grants SET expires=? WHERE id=?', expires, row.id);
-      return { clientId: row.client, scopes: [scope], expiresAt: row.access_exp, resource, config };
+      return { token, clientId: row.client, scopes: [scope], expiresAt: row.access_exp, resource, extra: { config } };
     },
   };
 }

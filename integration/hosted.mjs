@@ -7,9 +7,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { auth } from '@modelcontextprotocol/sdk/client/auth.js';
+import { Client, StreamableHTTPClientTransport, auth } from '@modelcontextprotocol/client';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { createHosted } from '../hosted/server.mjs';
 import { record, step } from './records.mjs';
 
@@ -74,13 +73,14 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   assert.match(challenge.headers.get('www-authenticate'), /oauth-protected-resource\/mcp/);
   assert.equal((await fetch(resource, { headers: { origin: 'https://other.example.invalid' } })).status, 403);
   const callback = 'http://127.0.0.1:5050/callback';
-  let info, verifier, tokens, authorization;
+  let info, verifier, tokens, authorization, disc;
   const provider = {
     redirectUrl: callback,
     clientMetadata: { client_name: 'Example', redirect_uris: [callback], token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] },
     clientInformation: () => info, saveClientInformation: data => { info = data; },
     codeVerifier: () => verifier, saveCodeVerifier: data => { verifier = data; },
+    discoveryState: () => disc, saveDiscoveryState: data => { disc = data; },
     tokens: () => tokens, saveTokens: data => { tokens = data; },
     redirectToAuthorization: url => { authorization = url; }, state: () => 'client-state',
   };
@@ -104,6 +104,16 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   });
   for (const redirect of ['https://other.example.invalid/callback', 'http://localhost.example.invalid/cb'])
     assert.equal((await register({ redirect_uris: [redirect] })).status, 400);
+  // Real-world MCP clients: loopback without trailing slash, approved HTTPS callbacks, and default/empty auth method or scope.
+  assert.equal((await register({ redirect_uris: ['http://localhost:5050'] })).status, 201);
+  const agyReg = await register({
+    client_name: 'Antigravity',
+    redirect_uris: ['https://antigravity.google/oauth-callback'],
+    token_endpoint_auth_method: 'client_secret_post',
+    scope: '',
+  });
+  assert.equal(agyReg.status, 201);
+  assert.equal((await agyReg.json()).token_endpoint_auth_method, 'none');
   const pending = await begin();
   for (const [name, value, error] of [
     ['resource', origin + '/other', 'invalid_target'], ['scope', 'write', 'invalid_scope'],
@@ -126,11 +136,16 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   ageSession = false;
   assert.match(await (await b.request(narrow(pending))).text(), /Create a namespace/);
   const account = await connect(null);
-  const projectClient = new Client({ name: 'projects', version: '1' });
+  const projectClient = new Client({ name: 'projects', version: '1' }, { versionNegotiation: { mode: 'auto' } });
   t.after(() => projectClient.close());
   await projectClient.connect(new StreamableHTTPClientTransport(resource, {
     requestInit: { headers: { authorization: 'Bearer ' + account.access_token } },
   }));
+  const projectSkills = new SkillsClient(projectClient);
+  assert.equal(projectSkills.supported, true, 'hosted MCP must expose MCP Skills extension');
+  const { skills: hostedSkills } = await projectSkills.list();
+  assert.equal(hostedSkills[0].frontmatter.name, 'maxq');
+  assert.equal((await projectSkills.read(hostedSkills[0])).verified, true);
   const project = async (name, args = {}) => {
     const response = await projectClient.callTool({ name, arguments: args });
     assert.ok(!response.isError, response.content[0].text);
@@ -146,7 +161,14 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   assert.deepEqual((await project('stats')).namespaces, ['first', 'second']);
   const ambiguous = await projectClient.callTool({ name: 'search', arguments: {} });
   assert.ok(ambiguous.isError);
-  assert.match(ambiguous.content[0].text, /namespace_required/);
+  const ambiguousData = JSON.parse(ambiguous.content[0].text);
+  assert.equal(ambiguousData.error, 'namespace_required');
+  assert.deepEqual(ambiguousData.namespaces, ['first', 'second']);
+  const typo = await projectClient.callTool({ name: 'search', arguments: { namespace: 'firs' } });
+  assert.ok(typo.isError);
+  const typoData = JSON.parse(typo.content[0].text);
+  assert.equal(typoData.error, 'namespace_not_found');
+  assert.deepEqual(typoData.available_namespaces, ['first', 'second']);
   const run = '01a27700-0000-7000-8000-0000000000a1';
   for (const namespace of ['first', 'second']) {
     const issued = await b.request('/keys', { name: 'fixture', days: '1', target: 'ns:' + namespace, access: 'write' });
@@ -182,6 +204,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     assert.equal(result.status, 303);
     const to = new URL(location(result));
     assert.equal(to.searchParams.get('state'), 'client-state');
+    assert.equal(to.searchParams.get('iss'), origin);
     assert.equal(to.origin + to.pathname, callback);
     return to.searchParams;
   }
