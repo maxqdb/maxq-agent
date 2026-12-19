@@ -188,6 +188,10 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   const projects = ['first', 'second', 'first'];
   assert.deepEqual(await Promise.all(projects.map(async namespace =>
     (await project('replay', { namespace, run, step: 0 })).step.text)), projects);
+  const hostedTemplates = (await projectClient.listResourceTemplates()).resourceTemplates;
+  assert.ok(hostedTemplates.some(rt => rt.uriTemplate === 'maxq://runs/{namespace}/{run}'));
+  const hostedRunRes = await projectClient.readResource({ uri: `maxq://runs/first/${run}` });
+  assert.equal(JSON.parse(hostedRunRes.contents[0].text).steps[0].preview, 'first');
   async function approve(path, decision = 'allow', namespace = null) {
     if (namespace) path = narrow(path);
     const page = await b.request(path);

@@ -1,6 +1,7 @@
 import {
   CLIENT_CAPABILITIES_META_KEY,
   McpServer,
+  ResourceTemplate,
   acceptedContent,
   createMcpHandler,
   inputRequired,
@@ -36,6 +37,23 @@ function runSummary(run) {
   return summary;
 }
 
+// Strip ANSI terminal escapes and hidden Unicode bidi/format overrides from untrusted trajectory text.
+const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const HIDDEN_BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]/g;
+function sanitizeText(value) {
+  return typeof value === 'string' ? value.replace(ANSI_ESCAPE, '').replace(HIDDEN_BIDI, '') : value;
+}
+
+function sanitizeMessageContent(content) {
+  if (typeof content === 'string') return sanitizeText(content);
+  if (Array.isArray(content)) {
+    return content.map(part => part && typeof part === 'object' && typeof part.text === 'string'
+      ? { ...part, text: sanitizeText(part.text) }
+      : part);
+  }
+  return content;
+}
+
 function compactStats(data) {
   if (Array.isArray(data.namespaces)) return data;
   const out = {};
@@ -54,13 +72,36 @@ function compact(name, data) {
   if (name === 'search') return { ...data, hits: data.hits.map(hit => ({ ...runSummary(hit), score: hit.score })) };
   if (name === 'query') {
     const { count, other_count, run_ids, groups, context, scores, missing_text_steps } = data;
-    const out = { count, other_count, run_ids, groups, context, scores, missing_text_steps };
+    const cleanContext = Array.isArray(context)
+      ? context.map(entry => entry && Array.isArray(entry.excerpts)
+        ? { ...entry, excerpts: entry.excerpts.map(ex => ({ ...ex, text: sanitizeText(ex.text) })) }
+        : entry)
+      : context;
+    const out = { count, other_count, run_ids, groups, context: cleanContext, scores, missing_text_steps };
     if (count === 0 && missing_text_steps > 0) {
       out.note = `${missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
     }
     return out;
   }
-  if (name === 'replay' || name === 'fork') return { ...data, run: runSummary(data.run) };
+  if (name === 'replay') {
+    const out = { ...data, run: runSummary(data.run) };
+    if (out.step && typeof out.step.text === 'string') out.step = { ...out.step, text: sanitizeText(out.step.text) };
+    if (Array.isArray(out.steps)) {
+      out.steps = out.steps.map(s => typeof s.preview === 'string' ? { ...s, preview: sanitizeText(s.preview) } : s);
+    }
+    return out;
+  }
+  if (name === 'model_input' && Array.isArray(data.messages)) {
+    return {
+      ...data,
+      messages: data.messages.map(m => ({
+        ...m,
+        content: sanitizeMessageContent(m.content),
+        ...('reasoning_content' in m ? { reasoning_content: sanitizeText(m.reasoning_content) } : {}),
+      })),
+    };
+  }
+  if (name === 'fork') return { ...data, run: runSummary(data.run) };
   return data;
 }
 
@@ -233,6 +274,43 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
     },
     async () => ({ contents: [{ uri, mimeType: 'text/markdown', text: read('../skills/maxq/SKILL.md') }] }),
   );
+  if (tools.replay) {
+    const isAccount = hosted && config.mode === 'account';
+    const template = new ResourceTemplate(
+      isAccount ? 'maxq://runs/{namespace}/{run}' : 'maxq://runs/{run}',
+      { list: undefined },
+    );
+    server.registerResource(
+      'maxq-run',
+      template,
+      {
+        title: 'MaxQ run outline',
+        description: isAccount
+          ? 'Read a trajectory run summary and step outline by namespace and run ID (URL-encode slashes in namespace).'
+          : `Read a trajectory run summary and step outline in namespace "${config.namespace}" by run ID.`,
+        mimeType: 'application/json',
+        cacheHint: { ttlMs: 0, cacheScope: 'private' },
+      },
+      async (resourceUri, vars) => {
+        if (reload) {
+          const current = reload();
+          if (current.url !== config.url || current.namespace !== config.namespace || current.mode !== config.mode)
+            throw new Error('Profile target changed. Restart MCP to load the new scope.');
+          config.key = current.key;
+        }
+        const rawRun = Array.isArray(vars.run) ? vars.run[0] : vars.run;
+        const rawNs = Array.isArray(vars.namespace) ? vars.namespace[0] : vars.namespace;
+        const input = tools.replay.schema.parse({
+          run: decodeURIComponent(String(rawRun || '')),
+          ...(isAccount ? { namespace: decodeURIComponent(String(rawNs || '')) } : {}),
+        });
+        const result = compact('replay', await tools.replay.call(input));
+        const text = JSON.stringify(result);
+        if (Buffer.byteLength(text) > 64000) throw new Error('Run outline exceeds 64 KB. Use replay with a specific step.');
+        return { contents: [{ uri: resourceUri.href, mimeType: 'application/json', text }] };
+      },
+    );
+  }
   for (const [name, tool] of Object.entries(tools)) {
     const validFields = Object.keys(tool.schema.shape);
     server.registerTool(name, {

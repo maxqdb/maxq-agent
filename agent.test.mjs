@@ -105,7 +105,7 @@ test('every operation works against maxq-server', { skip }, async t => {
   await record(server, ns, failed, [
     step('System', 'be brief'), step('User', 'fix the build'),
     step('Assistant', 'run build', { tool_calls: [{ name: 'build', token_start: 0, token_len: 9, call_id: 'c1', exit_code: 1 }] }),
-    step('ToolResult', 'No such file: main.c', { reward: 0 }),
+    step('ToolResult', '\x1b[31mNo such file: main.c\x1b[0m\u202E', { reward: 0 }),
   ], { status: 'Failed', total_reward: 0, tags: { language: 'python' } });
   await record(server, ns, passed, [step('User', 'hello'), step('Assistant', 'hi')],
     { status: 'Succeeded', total_reward: 1, model_id: 'policy-b' });
@@ -172,13 +172,20 @@ test('every operation works against maxq-server', { skip }, async t => {
   assert.deepEqual(outline.mcp.steps.map(s => s.role), ['System', 'User', 'Assistant', 'ToolResult']);
   assert.deepEqual(outline.mcp.steps[2].tools, ['build']);
   assert.equal(outline.mcp.steps[2].failed, true);
-  assert.match(outline.mcp.steps[3].preview, /No such file: main\.c/);
+  assert.equal(outline.mcp.steps[3].preview, 'No such file: main.c');
   const one = await ok('replay', { run: failed, step: 3 });
   assert.equal(one.mcp.step.text, 'No such file: main.c');
+  assert.equal(one.cli.step.text, '\x1b[31mNo such file: main.c\x1b[0m\u202E');
   assert.equal(one.mcp.step.token_offset, 30);
   assert.equal(one.mcp.step.tokens, undefined);
   assert.deepEqual((await ok('replay', { run: failed, step: 3, tokens: true })).mcp.step.tokens,
-    bytes('No such file: main.c'));
+    bytes('\x1b[31mNo such file: main.c\x1b[0m\u202E'));
+  const templates = (await client.listResourceTemplates()).resourceTemplates;
+  assert.ok(templates.some(rt => rt.uriTemplate === 'maxq://runs/{run}'));
+  const runRes = await client.readResource({ uri: `maxq://runs/${failed}` });
+  const runResJson = JSON.parse(runRes.contents[0].text);
+  assert.equal(runResJson.run.run_id, failed);
+  assert.equal(runResJson.steps[3].preview, 'No such file: main.c');
   assert.equal((await call('replay', { run: failed, step: 4 })).data.error, 'invalid_step');
   const missing = await call('replay', { run: '01a27700-0000-7000-8000-0000000000ff' });
   assert.equal(missing.data.error, 'not_found');
