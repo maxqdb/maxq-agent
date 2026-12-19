@@ -15,6 +15,14 @@ import { createProvider, scope } from './grants.mjs';
 
 const pkceS256 = verifier => createHash('sha256').update(verifier).digest('base64url');
 
+// Caddy on loopback is the only proxy. Take the client address it appends to X-Forwarded-For,
+// and ignore the header from any other peer.
+const fromLocalProxy = (address, hop) => hop === 0 && (address === '::1' || /^(::ffff:)?127\./.test(address));
+
+// Per client IP and minute. Hosted MCP platforms register and refresh from shared addresses.
+const perIp = (limit, message) => rateLimit({ windowMs: 60000, limit, standardHeaders: true, legacyHeaders: false, message });
+const throttled = { error: 'temporarily_unavailable', error_description: 'Too many requests. Retry in a minute.' };
+
 // Official HTTPS OAuth callback URIs for hosted/desktop MCP clients.
 export const DEFAULT_HTTPS_REDIRECTS = [
   'https://antigravity.google/oauth-callback',
@@ -132,7 +140,9 @@ export function createHosted(options) {
   });
   bridge.use(errorResponse);
 
-  const app = express().disable('x-powered-by').set('trust proxy', 'loopback');
+  const limit = { register: perIp(30, throttled), authorize: perIp(30, throttled), token: perIp(240, throttled),
+    mcp: perIp(240) };
+  const app = express().disable('x-powered-by').set('trust proxy', fromLocalProxy);
   app.use((req, res, next) => {
     res.set({
       'Cache-Control': 'no-store',
@@ -152,7 +162,7 @@ export function createHosted(options) {
   });
 
   // RFC 7591 Dynamic Client Registration
-  app.post('/register', express.json({ limit: '8kb' }), (req, res, next) => {
+  app.post('/register', limit.register, express.json({ limit: '8kb' }), (req, res, next) => {
     const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
     try {
       if (!body.token_endpoint_auth_method) body.token_endpoint_auth_method = 'none';
@@ -179,10 +189,11 @@ export function createHosted(options) {
   });
 
   // OAuth 2.1 Authorization (PKCE S256)
-  app.get('/authorize', (req, res, next) => {
+  app.get('/authorize', limit.authorize, (req, res, next) => {
     const q = req.query;
     const client = typeof q.client_id === 'string' ? provider.clientsStore.getClient(q.client_id) : null;
-    if (!client) return res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
+    if (!client) return res.status(400).json({ error: 'invalid_client',
+      error_description: 'Unknown or expired client_id. Clear the saved MaxQ sign-in in your MCP client and connect again.' });
     const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri : '';
     if (!client.redirect_uris.includes(redirectUri)) {
       return res.status(400).json({ error: 'invalid_request', error_description: 'Unregistered redirect_uri' });
@@ -216,7 +227,7 @@ export function createHosted(options) {
   });
 
   // OAuth 2.1 Token Exchange & Refresh Rotation
-  app.post('/token', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
+  app.post('/token', limit.token, express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
     try {
       const b = req.body || {};
       const client = typeof b.client_id === 'string' ? provider.clientsStore.getClient(b.client_id) : null;
@@ -252,7 +263,7 @@ export function createHosted(options) {
   });
 
   // RFC 7009 Token Revocation
-  app.post('/revoke', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
+  app.post('/revoke', limit.token, express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
     try {
       const b = req.body || {};
       const client = typeof b.client_id === 'string' ? provider.clientsStore.getClient(b.client_id) : null;
@@ -270,7 +281,7 @@ export function createHosted(options) {
       if (req.headers.origin && req.headers.origin !== origin) return res.sendStatus(403);
       next();
     },
-    rateLimit({ windowMs: 60000, limit: 240, standardHeaders: true, legacyHeaders: false }),
+    limit.mcp,
     async (req, res, next) => {
       try {
         const webReq = toWebRequest(req, origin + req.originalUrl);

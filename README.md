@@ -32,6 +32,8 @@ Run `npm ci --ignore-scripts`, then `npm test`. The offline tests always run. Th
 MAXQ_SERVER_BIN=/path/to/maxq-server npm test
 ```
 
+`npm run test:hosted` runs the hosted OAuth and MCP server over HTTP against a stub API, including registration floods and a database left by the previous release. `npm run test:hosted:dashboard` runs the full consent flow through the dashboard. Set `MAXQ_DASHBOARD_DIR` to its directory and `MAXQ_SERVER_BIN` to a matching server build.
+
 Set `MAXQ_REQUIRE_SERVER=1` in release checks so a missing binary fails instead of skipping. Run the contract against the server build that production serves before every release: it is the check that catches an operation calling a route the server no longer has.
 
 The version in the root `package.json` is the release version of both packages. `npm run build` writes it into each archive along with the package README in `cli/` or `mcp/` and the skill. Publish the archives from `dist/`.
