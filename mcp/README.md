@@ -1,4 +1,4 @@
-# maxq / mcp
+# MaxQ MCP
 
 Use hosted MCP for read access or [local stdio](#local) for forks and audits.
 

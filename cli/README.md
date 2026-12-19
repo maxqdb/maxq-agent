@@ -1,4 +1,4 @@
-# maxq / cli
+# MaxQ CLI
 
 Search failed runs, inspect a step, or count outcomes from the terminal.
 

@@ -1,4 +1,4 @@
-<h1><img src="./wordmark.svg" width="94" alt="MaxQ" align="middle"> <samp>/ agents</samp></h1>
+<h1><img src="./wordmark.svg" width="184" height="36" alt="MaxQ agents"></h1>
 
 Give your agent read access to trajectories in MaxQ.
 
