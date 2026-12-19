@@ -1,9 +1,13 @@
 import { bytes, step, record } from './integration/records.mjs';
+import { startServer } from './integration/fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { startServer } from './integration/fixture.mjs';
+import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { reference } from './shared/discovery.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/client';
@@ -47,6 +51,13 @@ for (const [mode, names] of Object.entries(expected)) {
     const schema = cli(env, 'env', 'schema');
     assert.equal(schema.status, 0);
     assert.deepEqual(Object.keys(schema.json), names);
+    assert.deepEqual(Object.keys(cli(env, 'env', 'help').json.operations), names);
+    assert.deepEqual(cli(env, 'env', 'help', names[0]).json, schema.json[names[0]]);
+    assert.deepEqual(cli(env, 'env', '__never__').json.retryable, false);
+    assert.deepEqual(cli(env, '__complete', 'env', 'schema').stdout.trim().split('\n'), names);
+    const scoped = cli(env, 'env', 'skill').stdout;
+    assert.equal(scoped, skill + '\n' + reference([mode]));
+    assert.ok(!scoped.includes(env.MAXQ_API_KEY));
     for (const era of ['auto', 'legacy']) {
       const { client, call } = await mcp(env, era);
       try {
@@ -70,7 +81,11 @@ for (const [mode, names] of Object.entries(expected)) {
         assert.equal((await skillsClient.read(skills[0])).verified, true);
         const guide = await client.readResource({ uri: 'maxq://guide' });
         assert.equal(guide.contents[0].text, skill);
+        const ops = await client.readResource({ uri: 'maxq://operations' });
+        assert.equal(ops.contents[0].text, reference([mode]));
         const failure = await call(names[0]);
+        assert.equal(failure.data.retryable, true);
+        assert.ok(failure.data.hint);
         assert.equal(failure.error, true);
         assert.equal(failure.data.error, 'unreachable');
         assert.ok(!JSON.stringify(failure.data).includes(env.MAXQ_API_KEY));
@@ -89,6 +104,81 @@ test('the CLI explains itself without a profile', () => {
   const missing = cli({ MAXQ_URL: 'http://127.0.0.1:1' }, 'env', 'stats').json;
   assert.equal(missing.error, 'missing_environment');
   assert.match(missing.message, /MAXQ_API_KEY, MAXQ_NAMESPACE/);
+});
+
+test('CLI and MCP return the same scoped stats over HTTP', async t => {
+  const requests = [];
+  const stats = { namespace: 'lab/sample', run_count: 7 };
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers.authorization === 'Bearer ' + key]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(stats));
+  });
+  const key = randomUUID();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => server.close());
+  const env = {
+    PATH: process.env.PATH,
+    MAXQ_URL: 'http://127.0.0.1:' + server.address().port,
+    MAXQ_MODE: 'read', MAXQ_NAMESPACE: stats.namespace, MAXQ_API_KEY: key,
+  };
+  const { stdout } = await promisify(execFile)(process.execPath, [join(root, 'cli/cli.mjs'), 'env', 'stats'], { env });
+  assert.deepEqual(JSON.parse(stdout), stats);
+  const { client, call } = await mcp(env);
+  t.after(() => client.close());
+  assert.deepEqual(await call('stats'), { error: false, data: stats });
+  assert.deepEqual(requests, Array(2).fill(['GET', '/v1/namespaces/lab%2Fsample/stats', true]));
+});
+
+test('bundled operation reference follows the tool schemas', () => {
+  assert.equal(readFileSync(join(root, 'skills/maxq/references/operations.md'), 'utf8'), reference());
+});
+
+test('profile discovery and shell completion stay local', t => {
+  const HOME = mkdtempSync(join(tmpdir(), 'maxq-profiles-'));
+  t.after(() => rmSync(HOME, { recursive: true, force: true }));
+  const dir = join(HOME, '.config', 'maxq');
+  mkdirSync(dir, { recursive: true });
+  const key = randomUUID();
+  writeFileSync(join(dir, 'lab.json'), JSON.stringify({ mode: 'audit', url: 'http://127.0.0.1:1', key }), { mode: 0o600 });
+  writeFileSync(join(dir, 'bad name.json'), '{}');
+  assert.deepEqual(cli({ HOME }, 'profiles').json, ['lab']);
+  assert.deepEqual(cli({ HOME }, '__complete', 'lab', 'help').stdout.trim().split('\n'), expected.audit);
+  for (const shell of ['bash', 'zsh', 'fish']) {
+    const result = cli({ HOME }, 'completion', shell);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /maxq-agent __complete/);
+    assert.ok(!result.stdout.includes(key));
+  }
+});
+
+test('an ambiguous fork outcome never authorizes an automatic retry', async t => {
+  let mutations = 0;
+  const server = createServer((req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({ steps: [{}] }));
+    mutations++;
+    res.writeHead(503);
+    res.end();
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(() => server.close());
+  const env = {
+    MAXQ_URL: 'http://127.0.0.1:' + server.address().port,
+    MAXQ_MODE: 'write', MAXQ_NAMESPACE: 'sample', MAXQ_API_KEY: randomUUID(),
+  };
+  const { client, call } = await mcp(env);
+  t.after(() => client.close());
+  const result = await call('fork', { run: '1', step: 0, confirm: true, child_run_id: '42' });
+  assert.equal(result.error, true);
+  assert.equal(result.data.retryable, false);
+  assert.match(result.data.hint, /Child ID: 42/);
+  assert.equal(mutations, 1);
 });
 
 // The contract below runs every operation against a real maxq-server, so a route the server stops serving fails here.

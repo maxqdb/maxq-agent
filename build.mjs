@@ -7,7 +7,7 @@ const root = import.meta.dirname;
 const dist = join(root, 'dist');
 mkdirSync(dist, { recursive: true });
 const files = {
-  cli: ['cli/cli.mjs'],
+  cli: ['cli/cli.mjs', 'cli/completion.mjs'],
   mcp: ['mcp/mcp.mjs', 'mcp/server.mjs'],
 };
 // The workspace version is the single release version for both packages.
@@ -20,7 +20,8 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     const manifest = JSON.parse(readFileSync(join(root, name, 'package.json'), 'utf8'));
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, version }, null, 2) + '\n');
     copyFileSync(join(root, name, 'README.md'), join(dir, 'README.md'));
-    for (const path of ['shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
+    copyFileSync(join(root, 'LICENSE'), join(dir, 'LICENSE'));
+    for (const path of ['shared/discovery.mjs', 'skills/maxq/references/operations.md', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       copyFileSync(join(root, path), join(dir, path));
     }

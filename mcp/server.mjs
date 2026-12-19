@@ -10,6 +10,7 @@ import {
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
+import { reference } from '../shared/discovery.mjs';
 import { operations, failure, namespaceId, request } from '../shared/operations.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -258,7 +259,7 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
         'server/discover': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
         'tools/list': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
         'resources/list': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
-        'resources/read': { ttlMs: CACHE_TTL_MS, cacheScope: 'public' },
+        'resources/read': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
       },
     },
   );
@@ -274,6 +275,10 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
     },
     async () => ({ contents: [{ uri, mimeType: 'text/markdown', text: read('../skills/maxq/SKILL.md') }] }),
   );
+  if (!hosted) server.registerResource('maxq-operations', 'maxq://operations', {
+    title: 'MaxQ operations', mimeType: 'text/markdown',
+    cacheHint: { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
+  }, async () => ({ contents: [{ uri: 'maxq://operations', mimeType: 'text/markdown', text: reference([config.mode]) }] }));
   if (tools.replay) {
     const isAccount = hosted && config.mode === 'account';
     const template = new ResourceTemplate(
@@ -341,6 +346,8 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
                 type: 'text',
                 text: JSON.stringify({
                   error: 'fork_cancelled',
+                  retryable: false,
+                  hint: 'Do not retry fork unless the user asks again.',
                   message: 'Fork was declined or cancelled by the user.',
                   next: 'Do not retry fork unless the user asks again.',
                 }),

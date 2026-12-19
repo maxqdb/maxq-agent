@@ -1,37 +1,61 @@
-# MaxQ agent tools
+<h1><img src="./wordmark.svg" width="94" alt="MaxQ" align="middle"> <samp>/ agents</samp></h1>
 
-The MCP server and CLI run locally. Both use the same API client and profile directory. The skill is a standalone Markdown file.
+Give your agent read access to trajectories in MaxQ.
 
-Use a supported Node release (see package.json) and npm. Build only the desired archive from the repository root.
+## connect
 
-| Component | Build | Install |
-| --- | --- | --- |
-| MCP | `npm run build -- mcp` | `npm install -g --ignore-scripts ./dist/maxqdb-mcp-VERSION.tgz` |
-| CLI | `npm run build -- cli` | `npm install -g --ignore-scripts ./dist/maxqdb-cli-VERSION.tgz` |
-| Skill | None | Copy `skills/maxq` into your client's skills directory, or run `maxq-agent skill`. Preserve any local changes. |
+Add this URL to your MCP client as a Streamable HTTP server.
 
-## Connect
-
-Use the API origin from your dashboard and a scoped key from Keys. Replace the uppercase placeholders. Enter the key at the hidden terminal prompt.
-
-```sh
-maxq-mcp connect PROFILE API_ORIGIN read NAMESPACE
+```text
+https://mcp.maxquery.dev/mcp
 ```
 
-Register the absolute path to `maxq-mcp` with the single argument `PROFILE` as a stdio server. For Codex you can append `codex` to the connect command for automatic registration. Call `stats` through the client to verify access. The server also provides the skill at `maxq://guide`.
+Sign in, approve access, then try this prompt.
 
-With the CLI alone, use `maxq-agent connect PROFILE API_ORIGIN read NAMESPACE`, then `maxq-agent PROFILE stats`. Run `maxq-agent PROFILE schema` to list operations.
+> Check MaxQ stats. Find up to five failed runs. Replay the first one and show me the step where it failed. If the cause is unclear, tell me what’s missing.
 
-Use `write` for branching or `audit` without a namespace for tenant usage and audit logs. A read verifies connectivity and read access only. Profiles store plaintext keys under ~/.config/maxq with owner-only file permissions on Unix. Use `maxq-mcp PROFILE renew` or `maxq-agent PROFILE renew` to replace a key. For secret managers, use profile `env` with MAXQ_API_KEY, MAXQ_URL, MAXQ_MODE and MAXQ_NAMESPACE. Omit the namespace for audit.
+A successful `stats` call confirms access, even with zero runs.
 
-## Development
+## other ways to work
 
-Run `npm ci --ignore-scripts`, then `npm test`. The offline tests always run. The server contract runs every operation through both clients against a real server on a temporary local store:
+| Interface | Start here |
+| --- | --- |
+| [CLI](cli/README.md) | Inspect runs from the terminal or pipe JSON into scripts |
+| [Local MCP](mcp/README.md) | Use stdio for local profiles, forks or audit access |
+| [Skill](skills/maxq/SKILL.md) | Give an agent the investigation guide |
+| [agent.md](https://app.maxquery.dev/agent.md) | Let an agent walk you through setup |
+
+## discover operations
+
+With a CLI profile named `lab`, inspect a command without making an API request.
+
+```sh
+maxq-agent lab help
+maxq-agent lab schema search
+```
+
+Local MCP clients can read `maxq://operations`. Both interfaces show only the operations available to the profile.
+
+[All operations](skills/maxq/references/operations.md) · [Shell completions](cli/README.md#completion)
+
+## develop locally
+
+Use Node.js 22.22.2+, 24.15+ or 26+ and npm. Tests run without a MaxQ account.
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm run build
+```
+
+Both packages are written to `dist/`. Run `npm run generate` after changing an operation schema.
+
+## server verification
+
+The server contract runs every operation through both clients against a real server on a temporary local store:
 
 ```sh
 MAXQ_SERVER_BIN=/path/to/maxq-server npm test
 ```
 
 Set `MAXQ_REQUIRE_SERVER=1` in release checks so a missing binary fails instead of skipping. Run the contract against the server build that production serves before every release: it is the check that catches an operation calling a route the server no longer has.
-
-The version in the root `package.json` is the release version of both packages. `npm run build` writes it into each archive along with the package README in `cli/` or `mcp/` and the skill. Publish the archives from `dist/`.

@@ -1,38 +1,81 @@
-# MaxQ CLI
+# maxq / cli
 
-Inspect trajectories from your terminal. Access requires an invited [MaxQ account](https://app.maxquery.dev/login).
+Search failed runs, inspect a step, or count outcomes from the terminal.
 
-Install with Node.js 22.22.2+, 24.15+ or 26+ and npm.
+[Profiles](#profiles) · [Completion](#completion) · [Errors](#errors)
+
+## install
+
+Run from the repository root with Node.js 22.22.2+, 24.15+ or 26+.
 
 ```sh
-npm install -g @maxqdb/cli
-maxq-agent connect lab https://api.maxquery.dev read NAMESPACE
+npm ci --ignore-scripts
+npm run build -- cli
+npm install -g --ignore-scripts ./dist/maxqdb-cli-0.2.0.tgz
+```
+
+## find a failed run
+
+Create a read key in [Keys](https://app.maxquery.dev/keys). Replace `my-corpus` with its corpus and enter the key at the hidden prompt. `lab` names the local profile.
+
+```sh
+maxq-agent connect lab https://api.maxquery.dev read my-corpus
+```
+
+```sh
 maxq-agent lab stats
 maxq-agent lab search '{"status":"Failed","limit":5}'
+```
+
+Copy a run ID from the results. Replace `RUN_ID` below to see the step outline and then the first step.
+
+```sh
+maxq-agent lab replay '{"run":"RUN_ID"}'
+maxq-agent lab replay '{"run":"RUN_ID","step":0}'
+```
+
+## scripts
+
+Operations write JSON to stdout. Errors go to stderr and exit with status 1.
+
+```sh
 maxq-agent lab query '{"limit":0,"group":"status"}'
 maxq-agent lab schema
 ```
 
-Every command prints one JSON value. Failures print `{"error","message"}` to stderr and exit 1. `maxq-agent lab schema` lists each operation with its JSON input schema, and `maxq-agent help` shows usage.
+The first command counts runs by status. The second prints the input schema for every operation available to the profile.
 
-Replace NAMESPACE with your namespace. Create a scoped read key in [Keys](https://app.maxquery.dev/keys) and enter it at the hidden prompt. Never pass credentials in command arguments or chat.
+## profiles
 
-## Operations
+The CLI and local MCP server share plaintext profiles in `~/.config/maxq` with owner-only permissions on Unix. Replace a key with `maxq-agent lab renew`.
 
-| Operation | Purpose |
+To avoid saving a profile, inject `MAXQ_URL`, `MAXQ_API_KEY`, `MAXQ_MODE` and `MAXQ_NAMESPACE` through your secret manager. Use `maxq-agent env stats` for a read or write key. For audit access, omit `MAXQ_NAMESPACE` and run `maxq-agent env usage`.
+
+Run `maxq-agent skill` to print the bundled agent instructions. See [agent.md](https://app.maxquery.dev/agent.md) for setup.
+
+## discover operations
+
+`maxq-agent profiles` lists saved profile names. Inspect the available operations and their inputs without making an API request.
+
+```sh
+maxq-agent lab help
+maxq-agent lab help search
+maxq-agent lab schema search
+maxq-agent lab skill
+```
+
+The last command prints the guide and the operation reference for this profile. After changing an operation schema, run `npm run generate` to refresh the bundled reference.
+
+## completion
+
+Add the line for your shell to its startup file. In Zsh, load completion after `compinit`.
+
+| Shell | Setup |
 | --- | --- |
-| `stats` | Storage, deduplication and run counts for the namespace |
-| `search` | List runs by status, model, tool, parent, reward, tags or time |
-| `query` | Count, group and select runs by conditions on runs and steps, including text and step sequences |
-| `replay` | Outline a run, or read one step |
-| `model_input` | Rebuild what the model saw before an ATIF step |
-| `fork` | Branch a run at a step (write profiles) |
-| `usage`, `audit` | Tenant counters and audit records (audit profiles) |
+| Bash | `source <(maxq-agent completion bash)` |
+| Zsh | `source <(maxq-agent completion zsh)` |
+| Fish | `maxq-agent completion fish \| source` |
 
-## Agent skill
+## errors
 
-Run `maxq-agent skill` to print the bundled skill. Save it as `maxq/SKILL.md` in your client's skills directory. Preserve local changes.
-
-Profiles are plaintext files in ~/.config/maxq with owner-only permissions on Unix. Use `maxq-agent lab renew` to replace the key. To avoid saving it, inject MAXQ_URL, MAXQ_API_KEY, MAXQ_MODE and MAXQ_NAMESPACE from a secret manager and use the profile `env`.
-
-See [agent setup](https://app.maxquery.dev/agent.md) for write and audit access.
+Read `hint` for the next step. A transient read failure can set `retryable` to `true`. Never retry a fork automatically. If its outcome is uncertain, check the child ID before trying again and reuse the same `child_run_id`.

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { failure, operations, settings, targetSettings } from './operations.mjs';
@@ -8,8 +8,27 @@ let executable;
 export const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const usage = (message, code = 'usage') => Object.assign(new Error(message), { code });
 const directory = join(homedir(), '.config', 'maxq');
+function validName(profile) {
+  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) && !['env', 'connect', 'help', 'skill', 'version'].includes(profile);
+}
+
+export function profiles() {
+  try {
+    return readdirSync(directory, { withFileTypes: true })
+      .filter(f => f.isFile() && f.name.endsWith('.json'))
+      .map(f => f.name.slice(0, -5)).filter(validName).sort();
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+export function profileMode(profile) {
+  return profile === 'env' ? process.env.MAXQ_MODE || 'read' : loadProfile(filename(profile)).mode;
+}
+
 function filename(profile) {
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) || ['env', 'connect', 'help', 'skill', 'version'].includes(profile))
+  if (!validName(profile))
     throw usage('Profile names are lowercase letters, digits, dashes and underscores. Run ' + executable + ' help.');
   return join(directory, profile + '.json');
 }
@@ -101,10 +120,10 @@ async function connect(args, entry, help) {
 }
 
 
-export async function run(name, invoke, callback, entry, extra = {}) {
+export async function run(name, invoke, callback, entry, extra = {}, discover) {
   executable = name;
   const help = {
-    connect: name + ' connect <profile> <origin> <read|write|audit> [namespace]' + (entry ? ' [codex]' : ''),
+    connect: name + ' connect <profile> <origin> <read|write|audit> [corpus]' + (entry ? ' [codex]' : ''),
     renew: name + ' <profile> renew',
     invoke: name + ' ' + invoke,
     environment: 'Use profile env with MAXQ_URL, MAXQ_API_KEY, MAXQ_MODE (read, write or audit) and MAXQ_NAMESPACE.',
@@ -113,6 +132,10 @@ export async function run(name, invoke, callback, entry, extra = {}) {
   async function main([profile, command, ...args]) {
     if (!profile || ['help', '--help', '-h'].includes(profile)) return help;
     if (['version', '--version', '-v'].includes(profile)) return { version };
+    if (discover) {
+      const local = discover(profile, command, args);
+      if (local !== null) return local;
+    }
     if (profile.startsWith('-')) throw usage('Unknown option. Run ' + name + ' help.');
     if (profile === 'connect') return connect([command, ...args], entry, help);
     if (command === 'renew') {

@@ -19,8 +19,9 @@
     "trajectories",
     "cli"
   ],
-  "publishConfig": {
-    "access": "public",
-    "registry": "https://registry.npmjs.org/"
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxqdb/maxq-agent.git"
   }
 }

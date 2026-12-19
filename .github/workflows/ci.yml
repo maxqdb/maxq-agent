@@ -1,0 +1,36 @@
+name: verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        version: ['22', '24', '26']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ matrix.version }}
+      - run: node -e "if (require('./package.json').private !== true) process.exit(1)"
+      - run: npm ci --ignore-scripts
+      - run: npm run generate && git diff --exit-code -- skills
+      - run: npm test
+      - run: npm run build
+      - run: |
+          for file in dist/*.tgz; do
+            test "$(wc -c < "$file")" -le 32768
+            tar -xOf "$file" package/package.json | jq -e '
+              .private == true and
+              ([(.dependencies, .optionalDependencies, .peerDependencies) | keys?] | flatten | sort) ==
+              (if .name == "@maxqdb/cli" then ["@inquirer/password","zod"]
+               else ["@inquirer/password","@modelcontextprotocol/server","zod"] end)'
+          done
+          npm install --prefix "$RUNNER_TEMP/consumer" --ignore-scripts ./dist/*.tgz
+          "$RUNNER_TEMP/consumer/node_modules/.bin/maxq-agent" skill | grep -q maxq
+          "$RUNNER_TEMP/consumer/node_modules/.bin/maxq-mcp" help
+          node checks/consumer.mjs "$RUNNER_TEMP/consumer"
