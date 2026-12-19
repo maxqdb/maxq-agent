@@ -135,7 +135,7 @@ export async function run(name, invoke, callback, entry, extra = {}) {
     const result = await main(process.argv.slice(2));
     if (result !== undefined) console.log(JSON.stringify(result));
   } catch (error) {
-    console.error(JSON.stringify(failure(error)));
+    console.error(JSON.stringify(failure(error, error?.validFields)));
     process.exitCode = 1;
   }
 }

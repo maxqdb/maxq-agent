@@ -1,13 +1,14 @@
+import { bytes, step, record } from './integration/records.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { startServer } from './integration/fixture.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 
 const root = import.meta.dirname;
 const skill = readFileSync(join(root, 'skills/maxq/SKILL.md'), 'utf8');
@@ -24,8 +25,8 @@ function cli(env, ...args) {
   return { status: out.status, stdout: out.stdout, get json() { return JSON.parse(out.stdout || out.stderr); } };
 }
 
-async function mcp(env) {
-  const client = new Client({ name: 'test', version: '1' });
+async function mcp(env, era = 'auto') {
+  const client = new Client({ name: 'test', version: '1' }, { versionNegotiation: { mode: era } });
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), 'env'], env: { PATH: process.env.PATH, ...env },
   }));
@@ -40,29 +41,42 @@ async function mcp(env) {
 }
 
 for (const [mode, names] of Object.entries(expected)) {
-  test(mode + ' exposes matching operations in both clients', async () => {
+  test(mode + ' exposes matching operations in both clients (2026-07-28 + 2025-11-25 + Skills)', async () => {
     const env = { MAXQ_URL: 'http://127.0.0.1:1', MAXQ_MODE: mode, MAXQ_API_KEY: randomUUID() };
     if (mode !== 'audit') env.MAXQ_NAMESPACE = 'sample';
     const schema = cli(env, 'env', 'schema');
     assert.equal(schema.status, 0);
     assert.deepEqual(Object.keys(schema.json), names);
-    const { client, call } = await mcp(env);
-    try {
-      assert.match(client.getInstructions(), mode === 'audit' ? /tenant usage/ : /namespace sample/);
-      const { tools } = await client.listTools();
-      assert.deepEqual(tools.map(t => t.name), names);
-      for (const tool of tools) {
-        assert.ok(tool.title);
-        assert.equal(tool.annotations.readOnlyHint, tool.name !== 'fork');
+    for (const era of ['auto', 'legacy']) {
+      const { client, call } = await mcp(env, era);
+      try {
+        assert.match(client.getInstructions(), mode === 'audit' ? /tenant audit/ : /namespace "sample"/);
+        const listRes = await client.listTools();
+        const { tools } = listRes;
+        if (era === 'auto') assert.equal(listRes.ttlMs, 300_000);
+        assert.deepEqual(tools.map(t => t.name), names);
+        for (const tool of tools) {
+          assert.ok(tool.title);
+          assert.ok(tool.description.includes('Use '), `${tool.name} missing Use trigger`);
+          assert.ok(tool.description.includes('Do not use'), `${tool.name} missing Do not use boundary`);
+          assert.equal(tool.annotations.readOnlyHint, tool.name !== 'fork');
+          assert.equal(tool.annotations.openWorldHint, false);
+        }
+        const skillsClient = new SkillsClient(client);
+        assert.equal(skillsClient.supported, true);
+        const { skills } = await skillsClient.list();
+        assert.equal(skills.length, 1);
+        assert.equal(skills[0].frontmatter.name, 'maxq');
+        assert.equal((await skillsClient.read(skills[0])).verified, true);
+        const guide = await client.readResource({ uri: 'maxq://guide' });
+        assert.equal(guide.contents[0].text, skill);
+        const failure = await call(names[0]);
+        assert.equal(failure.error, true);
+        assert.equal(failure.data.error, 'unreachable');
+        assert.ok(!JSON.stringify(failure.data).includes(env.MAXQ_API_KEY));
+      } finally {
+        await client.close();
       }
-      const guide = await client.readResource({ uri: 'maxq://guide' });
-      assert.equal(guide.contents[0].text, skill);
-      const failure = await call(names[0]);
-      assert.equal(failure.error, true);
-      assert.equal(failure.data.error, 'unreachable');
-      assert.ok(!JSON.stringify(failure.data).includes(env.MAXQ_API_KEY));
-    } finally {
-      await client.close();
     }
   });
 }
@@ -83,48 +97,6 @@ const skip = bin ? false : 'set MAXQ_SERVER_BIN to a maxq-server binary to run t
 if (!bin && process.env.MAXQ_REQUIRE_SERVER === '1')
   test('server contract requires MAXQ_SERVER_BIN', () => assert.fail('MAXQ_SERVER_BIN is not set'));
 
-const freePort = () => new Promise(resolve => {
-  const probe = createServer().listen(0, '127.0.0.1', () => {
-    const { port } = probe.address();
-    probe.close(() => resolve(port));
-  });
-});
-
-async function startServer(t) {
-  const store = mkdtempSync(join(tmpdir(), 'maxq-agent-test-'));
-  const port = await freePort();
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('MAXQ_')));
-  const proc = spawn(bin, ['--bind', '127.0.0.1:' + port, '--bootstrap-tenant', 'agent-tests', '--log-level', 'warn',
-    '--s3-local-dir', store], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  t.after(() => { proc.kill(); rmSync(store, { recursive: true, force: true }); });
-  let log = '';
-  for (const stream of [proc.stdout, proc.stderr]) stream.on('data', chunk => { log += chunk; });
-  const url = 'http://127.0.0.1:' + port;
-  for (let i = 0; i < 300; i++) {
-    const key = log.match(/^MAXQ_BOOTSTRAP_API_KEY=(.+)$/m)?.[1];
-    if (key && await fetch(url + '/healthz').then(r => r.ok, () => false)) return { url, key };
-    if (proc.exitCode !== null) break;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  throw new Error('maxq-server did not start:\n' + log.replace(/^MAXQ_BOOTSTRAP_API_KEY=.*$/m, ''));
-}
-
-const bytes = text => [...Buffer.from(text)];
-const tokenizer = { name: 'utf8-bytes', vocab_size: 256, chat_template_hash: null,
-  tokenizer_hash: bytes(Buffer.from('d3554f298d9858434682714b17b5a147139f0eedb54b83b2be8e714dbfe87a3a', 'hex')) };
-const step = (role, text, extra = {}) => ({ role, tokens: bytes(text), timestamp_ns: 0, latency_us: 0, reward: null,
-  tool_calls: [], attributes: {}, loss_mask: null, logprobs: null, kv_cache_hash: null, encoding: {}, ...extra });
-
-async function record({ url, key }, ns, run_id, steps, { status, total_reward, atif, ...identity } = {}) {
-  const response = await fetch(url + '/v1/s3/record?prefix=' + ns, {
-    method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
-    body: JSON.stringify({ run_id, tokenizer, revision: 0, steps, status, total_reward, atif, create: {
-      model_id: 'policy-a', dataset: 'agent', tags: {}, legal_hold: false, parent_run_id: null, fork_step_idx: null,
-      fork_token_offset: null, ...identity } }),
-  });
-  assert.equal(response.status, 200, await response.text());
-}
-
 test('every operation works against maxq-server', { skip }, async t => {
   const server = await startServer(t);
   const ns = 'contract';
@@ -133,7 +105,7 @@ test('every operation works against maxq-server', { skip }, async t => {
   await record(server, ns, failed, [
     step('System', 'be brief'), step('User', 'fix the build'),
     step('Assistant', 'run build', { tool_calls: [{ name: 'build', token_start: 0, token_len: 9, call_id: 'c1', exit_code: 1 }] }),
-    step('ToolResult', 'No such file: main.c', { reward: 0 }),
+    step('ToolResult', '\x1b[31mNo such file: main.c\x1b[0m\u202E', { reward: 0 }),
   ], { status: 'Failed', total_reward: 0, tags: { language: 'python' } });
   await record(server, ns, passed, [step('User', 'hello'), step('Assistant', 'hi')],
     { status: 'Succeeded', total_reward: 1, model_id: 'policy-b' });
@@ -157,6 +129,8 @@ test('every operation works against maxq-server', { skip }, async t => {
 
   const stats = await ok('stats');
   assert.equal(stats.mcp.run_count, 3);
+  assert.equal(stats.mcp.estimated_monthly_cost_usd, undefined);
+  assert.equal(stats.mcp.counters, undefined);
 
   const search = await ok('search', { status: 'Failed' });
   assert.deepEqual(search.mcp.hits.map(h => h.run_id), [failed]);
@@ -181,6 +155,8 @@ test('every operation works against maxq-server', { skip }, async t => {
   const text = await ok('query', { filter: { step: { all: [{ text: 'needle' }] } }, context: 200 });
   assert.deepEqual(text.mcp.run_ids, [session]);
   assert.ok(text.mcp.context[0].excerpts.some(e => e.text.includes('needle')));
+  const textShort = await ok('query', { text: 'needle' });
+  assert.deepEqual(textShort.mcp.run_ids, [session]);
   const sequence = await ok('query', { filter: { within: [
     { all: [{ field: ['role', 'eq', 'User'] }] }, { all: [{ field: ['role', 'eq', 'ToolResult'] }] }, 4] } });
   assert.deepEqual(sequence.mcp.run_ids, [failed]);
@@ -190,16 +166,26 @@ test('every operation works against maxq-server', { skip }, async t => {
   const rejected = await call('query', { filter: { text: 'needle' } });
   assert.equal(rejected.data.error, 'invalid_input');
   assert.match(rejected.data.detail, /text belongs inside step/);
+  assert.match(rejected.data.next, /top-level "text"/);
 
   const outline = await ok('replay', { run: failed });
   assert.deepEqual(outline.mcp.steps.map(s => s.role), ['System', 'User', 'Assistant', 'ToolResult']);
   assert.deepEqual(outline.mcp.steps[2].tools, ['build']);
+  assert.equal(outline.mcp.steps[2].failed, true);
+  assert.equal(outline.mcp.steps[3].preview, 'No such file: main.c');
   const one = await ok('replay', { run: failed, step: 3 });
   assert.equal(one.mcp.step.text, 'No such file: main.c');
+  assert.equal(one.cli.step.text, '\x1b[31mNo such file: main.c\x1b[0m\u202E');
   assert.equal(one.mcp.step.token_offset, 30);
   assert.equal(one.mcp.step.tokens, undefined);
   assert.deepEqual((await ok('replay', { run: failed, step: 3, tokens: true })).mcp.step.tokens,
-    bytes('No such file: main.c'));
+    bytes('\x1b[31mNo such file: main.c\x1b[0m\u202E'));
+  const templates = (await client.listResourceTemplates()).resourceTemplates;
+  assert.ok(templates.some(rt => rt.uriTemplate === 'maxq://runs/{run}'));
+  const runRes = await client.readResource({ uri: `maxq://runs/${failed}` });
+  const runResJson = JSON.parse(runRes.contents[0].text);
+  assert.equal(runResJson.run.run_id, failed);
+  assert.equal(runResJson.steps[3].preview, 'No such file: main.c');
   assert.equal((await call('replay', { run: failed, step: 4 })).data.error, 'invalid_step');
   const missing = await call('replay', { run: '01a27700-0000-7000-8000-0000000000ff' });
   assert.equal(missing.data.error, 'not_found');
