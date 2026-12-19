@@ -1,10 +1,6 @@
-# MaxQ MCP
+### maxq mcp
 
-Use hosted MCP for read access or [local stdio](#local) for forks and audits.
-
-## hosted
-
-Add this Streamable HTTP server to your MCP client.
+Add this Streamable HTTP server for read access. Use [local stdio](#local) for forks and audits.
 
 ```text
 https://mcp.maxquery.dev/mcp
@@ -12,7 +8,7 @@ https://mcp.maxquery.dev/mcp
 
 Sign in, approve access, then ask your agent to call `stats`. A run count of zero confirms access to an empty corpus.
 
-## local
+### local
 
 For clients without OAuth, use a local profile. Run from the repository root with Node.js 22.22.2+, 24.15+ or 26+.
 
@@ -44,7 +40,7 @@ For clients using `mcpServers`, replace the command path with the output of `com
 
 Restart the client and call `stats`. Read `maxq://guide` for the agent instructions.
 
-## tools by profile
+### tools by profile
 
 | Profile | Tools |
 | --- | --- |
