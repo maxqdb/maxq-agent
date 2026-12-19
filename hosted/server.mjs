@@ -14,6 +14,20 @@ import { createHostedMcpHandler } from '../mcp/server.mjs';
 import { createProvider, scope } from './grants.mjs';
 
 const pkceS256 = verifier => createHash('sha256').update(verifier).digest('base64url');
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+// RFC 8252: loopback redirects registered without an explicit port match any ephemeral port on the same host and path.
+function redirectMatches(registered, requested) {
+  if (registered.includes(requested)) return true;
+  if (!URL.canParse(requested)) return false;
+  const req = new URL(requested);
+  if (req.protocol !== 'http:' || !LOOPBACK_HOSTS.has(req.hostname)) return false;
+  return registered.some(uri => {
+    if (!URL.canParse(uri)) return false;
+    const reg = new URL(uri);
+    return reg.protocol === 'http:' && reg.port === '' && reg.hostname === req.hostname && reg.pathname === req.pathname;
+  });
+}
 
 // Official HTTPS OAuth callback URIs for hosted/desktop MCP clients.
 export const DEFAULT_HTTPS_REDIRECTS = [
@@ -151,8 +165,11 @@ export function createHosted(options) {
     res.set('Access-Control-Allow-Origin', '*').json(resourceMetadata);
   });
 
+  const oauthLimit = rateLimit({ windowMs: 60000, limit: 60, standardHeaders: true, legacyHeaders: false });
+  const tokenLimit = rateLimit({ windowMs: 60000, limit: 120, standardHeaders: true, legacyHeaders: false });
+
   // RFC 7591 Dynamic Client Registration
-  app.post('/register', express.json({ limit: '8kb' }), (req, res, next) => {
+  app.post('/register', oauthLimit, express.json({ limit: '8kb' }), (req, res, next) => {
     const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
     try {
       if (!body.token_endpoint_auth_method) body.token_endpoint_auth_method = 'none';
@@ -179,12 +196,12 @@ export function createHosted(options) {
   });
 
   // OAuth 2.1 Authorization (PKCE S256)
-  app.get('/authorize', (req, res, next) => {
+  app.get('/authorize', oauthLimit, (req, res, next) => {
     const q = req.query;
     const client = typeof q.client_id === 'string' ? provider.clientsStore.getClient(q.client_id) : null;
     if (!client) return res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
     const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri : '';
-    if (!client.redirect_uris.includes(redirectUri)) {
+    if (!redirectMatches(client.redirect_uris, redirectUri)) {
       return res.status(400).json({ error: 'invalid_request', error_description: 'Unregistered redirect_uri' });
     }
     const failRedirect = (code, desc) => {
@@ -192,6 +209,7 @@ export function createHosted(options) {
       to.searchParams.set('error', code);
       if (desc) to.searchParams.set('error_description', desc);
       if (typeof q.state === 'string') to.searchParams.set('state', q.state);
+      to.searchParams.set('iss', origin);
       return res.redirect(302, to.href);
     };
     try {
@@ -216,7 +234,7 @@ export function createHosted(options) {
   });
 
   // OAuth 2.1 Token Exchange & Refresh Rotation
-  app.post('/token', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
+  app.post('/token', tokenLimit, express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
     try {
       const b = req.body || {};
       const client = typeof b.client_id === 'string' ? provider.clientsStore.getClient(b.client_id) : null;
@@ -252,7 +270,7 @@ export function createHosted(options) {
   });
 
   // RFC 7009 Token Revocation
-  app.post('/revoke', express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
+  app.post('/revoke', tokenLimit, express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 16 }), (req, res, next) => {
     try {
       const b = req.body || {};
       const client = typeof b.client_id === 'string' ? provider.clientsStore.getClient(b.client_id) : null;

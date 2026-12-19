@@ -17,5 +17,8 @@ if (process.argv.length === 3 && process.argv[2] === 'skill') {
   try { input = JSON.parse(args[0] ?? '{}'); }
   catch { throw Object.assign(new Error(`Pass one valid JSON object, for example '{"limit":5}'.`), { code: 'usage' }); }
   const tool = tools[command];
-  return tool.call(tool.schema.parse(input));
+  let parsed;
+  try { parsed = tool.schema.parse(input); }
+  catch (error) { throw Object.assign(error, { validFields: Object.keys(tool.schema.shape) }); }
+  return tool.call(parsed);
 }, undefined, { skill: 'maxq-agent skill prints the agent guide as Markdown.' });

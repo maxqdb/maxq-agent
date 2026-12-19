@@ -73,10 +73,12 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     registerClient(c) {
       const authMethod = c.token_endpoint_auth_method || 'none';
       if (!['none', 'client_secret_post', 'client_secret_basic'].includes(authMethod) ||
-          !c.redirect_uris?.length || c.redirect_uris.length > 8 ||
+          !Array.isArray(c.redirect_uris) || !c.redirect_uris.length || c.redirect_uris.length > 8 ||
           !c.redirect_uris.every(v => redirectAllowed(v, redirects)) ||
-          c.grant_types?.some(t => !['authorization_code','refresh_token'].includes(t)) ||
-          c.response_types?.some(t => t !== 'code'))
+          (c.grant_types !== undefined && (!Array.isArray(c.grant_types) ||
+            c.grant_types.some(t => !['authorization_code','refresh_token'].includes(t)))) ||
+          (c.response_types !== undefined && (!Array.isArray(c.response_types) ||
+            c.response_types.some(t => t !== 'code'))))
         throw InvalidClientMetadataError('Use a public client and a loopback or approved HTTPS callback');
       const requestedScopes = typeof c.scope === 'string' && c.scope.trim() ? c.scope.trim().split(/\s+/) : undefined;
       checkScope(requestedScopes);
@@ -100,7 +102,9 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     if (params.resource && params.resource.href !== resource.href) throw InvalidTargetError('Specify the MCP resource');
     if (!redirectAllowed(params.redirectUri, redirects) || !/^[\w-]{43}$/.test(params.codeChallenge) ||
         params.state?.length > 1024) throw InvalidRequestError('Invalid authorization parameters');
-    if (get('SELECT COUNT(*) n FROM pending').n >= 4096) throw TemporarilyUnavailableError('Try again later');
+    if (get('SELECT COUNT(*) n FROM pending').n >= 4096 ||
+        get('SELECT COUNT(*) n FROM pending WHERE client=?', client.client_id).n >= 32)
+      throw TemporarilyUnavailableError('Try again later');
     const handle = random();
     run('UPDATE clients SET expires=? WHERE id=?', clock() + registrationLifetime, client.client_id);
     run('INSERT INTO pending VALUES(?,?,?,?,?,?)', hash(handle), client.client_id, params.redirectUri,

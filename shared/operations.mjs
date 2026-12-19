@@ -307,21 +307,36 @@ export function operations(config) {
           offset += s.tokens.length;
           return view;
         });
-        if (step === undefined) return {
-          run: meta, atif: data.atif != null,
-          steps: views.slice(0, 200).map(({ step_idx, role, token_len, reward, tool_calls, attributes, text }) => {
-            const failed = tool_calls.some(t => (t.exit_code != null && t.exit_code !== 0) || t.is_error === true) ||
-              (attributes?.exit_code != null && Number(attributes.exit_code) !== 0);
-            const entry = { step_idx, role, token_len, reward, tools: tool_calls.map(t => t.name) };
-            if (failed) entry.failed = true;
-            if (text) {
-              const clean = text.replace(/\s+/g, ' ').trim();
-              if (clean) entry.preview = clean.length > 120 ? clean.slice(0, 120) + '...' : clean;
-            }
-            return entry;
-          }),
-          steps_truncated: views.length > 200,
-        };
+        if (step === undefined) {
+          let previewBytes = 0;
+          const PREVIEW_BUDGET = 16000;
+          return {
+            run: meta, atif: data.atif != null,
+            steps: views.slice(0, 200).map(({ step_idx, role, token_len, reward, tool_calls, attributes, text }) => {
+              const failed = tool_calls.some(t => (t.exit_code != null && t.exit_code !== 0) || t.is_error === true) ||
+                (attributes?.exit_code != null && Number(attributes.exit_code) !== 0);
+              const entry = { step_idx, role, token_len, reward, tools: tool_calls.map(t => t.name) };
+              if (failed) entry.failed = true;
+              if (text && previewBytes < PREVIEW_BUDGET) {
+                const clean = text.replace(/\s+/g, ' ').trim();
+                if (clean) {
+                  let snippet = clean.slice(0, 120);
+                  while (Buffer.byteLength(JSON.stringify(snippet)) > 160 && snippet.length > 0) {
+                    snippet = snippet.slice(0, Math.floor(snippet.length * 0.75));
+                  }
+                  const preview = snippet.length < clean.length ? snippet + '...' : snippet;
+                  const size = Buffer.byteLength(JSON.stringify(preview));
+                  if (previewBytes + size <= PREVIEW_BUDGET) {
+                    entry.preview = preview;
+                    previewBytes += size;
+                  }
+                }
+              }
+              return entry;
+            }),
+            steps_truncated: views.length > 200,
+          };
+        }
         if (!views.length) throw fail('This run has no steps. Use search to select another run.', { code: 'invalid_step' });
         if (step >= views.length) throw fail(`Use a zero-based step from 0 to ${views.length - 1}.`, { code: 'invalid_step' });
         return { run: meta, step: views[step] };

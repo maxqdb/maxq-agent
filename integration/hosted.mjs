@@ -104,8 +104,21 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
   });
   for (const redirect of ['https://other.example.invalid/callback', 'http://localhost.example.invalid/cb'])
     assert.equal((await register({ redirect_uris: [redirect] })).status, 400);
+  // Non-array DCR metadata must fail with 400 invalid_client_metadata, never 500 TypeError.
+  for (const bad of [{ redirect_uris: 'x' }, { redirect_uris: ['http://127.0.0.1/cb'], grant_types: 'authorization_code' },
+    { redirect_uris: ['http://127.0.0.1/cb'], response_types: 'code' }])
+    assert.equal((await register(bad)).status, 400);
   // Real-world MCP clients: loopback without trailing slash, approved HTTPS callbacks, and default/empty auth method or scope.
   assert.equal((await register({ redirect_uris: ['http://localhost:5050'] })).status, 201);
+  const ephemeralReg = await (await register({ redirect_uris: ['http://127.0.0.1/cb'] })).json();
+  const ephemeralAuth = await fetch(origin + '/authorize?' + new URLSearchParams({
+    client_id: ephemeralReg.client_id, redirect_uri: 'http://127.0.0.1:54321/cb', response_type: 'code',
+    code_challenge_method: 'plain', code_challenge: 'a'.repeat(43),
+  }), manual);
+  assert.equal(ephemeralAuth.status, 302);
+  const ephemeralErr = new URL(location(ephemeralAuth));
+  assert.equal(ephemeralErr.searchParams.get('error'), 'invalid_request');
+  assert.equal(ephemeralErr.searchParams.get('iss'), origin);
   const agyReg = await register({
     client_name: 'Antigravity',
     redirect_uris: ['https://antigravity.google/oauth-callback'],
