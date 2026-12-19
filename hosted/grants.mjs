@@ -17,8 +17,14 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => Math.floor(Date.now() / 1000);
 const idleLimit = 30 * 86400;
 const grantLimit = 90 * 86400;
-const registrationLifetime = grantLimit + 600; // Allow time for consent before the grant starts.
+const pendingLifetime = 600;
+// A client that never completes consent expires soon. Consent extends it past every grant it holds.
+const registrationLifetime = 3600;
+const clientLifetime = grantLimit + pendingLifetime;
 const accessLifetime = 15 * 60;
+const maxClients = 10000;
+const maxPending = 4096;
+const maxPendingPerClient = 16;
 
 function redirectAllowed(value, allowed) {
   if (typeof value !== 'string' || !URL.canParse(value) || value.length > 512 || /[\\#\s]/.test(value)) return false;
@@ -49,6 +55,8 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       redirect TEXT, challenge TEXT, access TEXT UNIQUE, access_exp INTEGER, refresh TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS spent (digest TEXT PRIMARY KEY, grant_id TEXT REFERENCES grants ON DELETE CASCADE);
     CREATE INDEX IF NOT EXISTS spent_grant ON spent(grant_id);
+    CREATE INDEX IF NOT EXISTS pending_client ON pending(client);
+    CREATE INDEX IF NOT EXISTS grants_client ON grants(client);
   `);
   const get = (q, ...values) => db.prepare(q).get(...values);
   const run = (q, ...values) => db.prepare(q).run(...values);
@@ -63,9 +71,22 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       throw error;
     }
   }
+  const count = (table, where = '1', ...values) => get('SELECT COUNT(*) n FROM ' + table + ' WHERE ' + where, ...values).n;
   function clean() {
-    for (const table of ['pending', 'grants', 'clients'])
-      run('DELETE FROM ' + table + ' WHERE expires <= ?', clock());
+    const t = clock();
+    for (const table of ['pending', 'grants']) run('DELETE FROM ' + table + ' WHERE expires <= ?', t);
+    // A client with a live request keeps it until consent, which extends the client, or until the request expires.
+    run(`DELETE FROM clients WHERE expires <= ? AND NOT EXISTS (SELECT 1 FROM pending WHERE client=clients.id)
+         AND NOT EXISTS (SELECT 1 FROM grants WHERE client=clients.id)`, t);
+  }
+  // Make room by dropping the oldest client without a grant, preferring one with no request in progress.
+  function evictClient() {
+    for (const busy of ['NOT EXISTS', 'EXISTS']) {
+      const victim = get(`SELECT id FROM clients WHERE NOT EXISTS (SELECT 1 FROM grants WHERE client=clients.id)
+        AND ${busy} (SELECT 1 FROM pending WHERE client=clients.id) ORDER BY rowid LIMIT 1`);
+      if (victim) return run('DELETE FROM clients WHERE id=?', victim.id);
+    }
+    throw TemporarilyUnavailableError('Registration full');
   }
   clean();
   const timer = setInterval(clean, 60000).unref();
@@ -82,13 +103,16 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
         throw InvalidClientMetadataError('Use a public client and a loopback or approved HTTPS callback');
       const requestedScopes = typeof c.scope === 'string' && c.scope.trim() ? c.scope.trim().split(/\s+/) : undefined;
       checkScope(requestedScopes);
-      if (get('SELECT COUNT(*) n FROM clients').n >= 10000) throw TemporarilyUnavailableError('Registration full');
       const client = {
         client_id: c.client_id, client_id_issued_at: c.client_id_issued_at,
         redirect_uris: c.redirect_uris, token_endpoint_auth_method: 'none',
         grant_types: ['authorization_code','refresh_token'], response_types: ['code'], scope,
       };
-      run('INSERT INTO clients VALUES(?,?,?)', client.client_id, JSON.stringify(client), clock() + registrationLifetime);
+      transaction(() => {
+        if (count('clients') >= maxClients) clean();
+        if (count('clients') >= maxClients) evictClient();
+        run('INSERT INTO clients VALUES(?,?,?)', client.client_id, JSON.stringify(client), clock() + registrationLifetime);
+      });
       return client;
     },
     getClient(id) {
@@ -102,13 +126,19 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
     if (params.resource && params.resource.href !== resource.href) throw InvalidTargetError('Specify the MCP resource');
     if (!redirectAllowed(params.redirectUri, redirects) || !/^[\w-]{43}$/.test(params.codeChallenge) ||
         params.state?.length > 1024) throw InvalidRequestError('Invalid authorization parameters');
-    if (get('SELECT COUNT(*) n FROM pending').n >= 4096 ||
-        get('SELECT COUNT(*) n FROM pending WHERE client=?', client.client_id).n >= 32)
-      throw TemporarilyUnavailableError('Try again later');
     const handle = random();
-    run('UPDATE clients SET expires=? WHERE id=?', clock() + registrationLifetime, client.client_id);
-    run('INSERT INTO pending VALUES(?,?,?,?,?,?)', hash(handle), client.client_id, params.redirectUri,
-      params.codeChallenge, params.state ?? null, clock() + 600);
+    // A new request replaces the oldest one past either cap, so a flood cannot lock out real users.
+    const oldest = (where, n, ...values) => run(`DELETE FROM pending WHERE id IN
+      (SELECT id FROM pending WHERE ${where} ORDER BY rowid LIMIT ?)`, ...values, n);
+    transaction(() => {
+      const mine = count('pending', 'client=?', client.client_id);
+      if (mine >= maxPendingPerClient) oldest('client=?', mine - maxPendingPerClient + 1, client.client_id);
+      if (count('pending') >= maxPending) run('DELETE FROM pending WHERE expires <= ?', clock());
+      const all = count('pending');
+      if (all >= maxPending) oldest('1', all - maxPending + 1);
+      run('INSERT INTO pending VALUES(?,?,?,?,?,?)', hash(handle), client.client_id, params.redirectUri,
+        params.codeChallenge, params.state ?? null, clock() + pendingLifetime);
+    });
     res.redirect(303, dashboard + '/mcp/consent?request=' + handle);
   }
 
@@ -152,6 +182,7 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       run(`INSERT INTO grants(id,client,owner,namespace,audience,sealed,expires,code,redirect,challenge,deadline)
            VALUES(?,?,?,?,?,?,?,?,?,?,?)`, keyId, row.client, hash(owner), namespace, resource.href, data,
            Math.min(issued + 60, deadline), hash(code), row.redirect, row.challenge, deadline);
+      run('UPDATE clients SET expires=MAX(expires,?) WHERE id=?', issued + clientLifetime, row.client);
       url.searchParams.set('code',code);
     });
     return { location: url.href };

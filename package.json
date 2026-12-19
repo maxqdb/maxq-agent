@@ -26,7 +26,8 @@
     "generate": "node generate.mjs",
     "build": "node build.mjs",
     "test": "node --test",
-    "test:hosted": "node --test integration/hosted.mjs"
+    "test:hosted": "node --test hosted.test.mjs",
+    "test:hosted:dashboard": "node --test integration/hosted.mjs"
   },
   "dependencies": {
     "@inquirer/password": "^6.0.0",
