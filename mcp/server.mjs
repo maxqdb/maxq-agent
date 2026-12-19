@@ -10,10 +10,47 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
 import { operations, failure, namespaceId, request } from '../shared/operations.mjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const CACHE_TTL_MS = 300_000;
+
+// One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
+// 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
+// bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
+const hostedLimits = { calls: 32, callsPerGrant: 8, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20 };
+const hostedReads = new AsyncLocalStorage();
+
+function toolGate(limits) {
+  let calls = 0, held = 0;
+  const perGrant = new Map();
+  return grant => {
+    const mine = perGrant.get(grant) ?? 0;
+    if (calls >= limits.calls || mine >= limits.callsPerGrant) return;
+    calls++;
+    perGrant.set(grant, mine + 1);
+    let reserved = 0;
+    return {
+      limit: limits.responseBytes,
+      take(bytes) {
+        if (held + bytes > limits.heldBytes) return false;
+        held += bytes;
+        reserved += bytes;
+        return true;
+      },
+      release() {
+        calls--;
+        held -= reserved;
+        reserved = 0;
+        const left = perGrant.get(grant) - 1;
+        if (left) perGrant.set(grant, left);
+        else perGrant.delete(grant);
+      },
+    };
+  };
+}
+
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const forkConfirmSchema = z.object({
   approve: z.boolean().default(true).describe('Approve creating this child branch.'),
@@ -205,7 +242,7 @@ export async function loadBundledSkills() {
   return cachedSkills;
 }
 
-export function createMcpServer(config, reload, { hosted = false, skills } = {}) {
+export function createMcpServer(config, reload, { hosted = false, skills, admit } = {}) {
   const tools = hosted && config.mode === 'account' ? accountTools(config) : operations(config);
   const { version } = JSON.parse(read('../package.json'));
   const server = new McpServer(
@@ -241,7 +278,13 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
       inputSchema: tool.schema,
       annotations: { readOnlyHint: !tool.write, destructiveHint: false, idempotentHint: !tool.write, openWorldHint: false },
     }, async (args, ctx) => {
+      const slot = admit?.();
       try {
+        if (admit && !slot) {
+          throw Object.assign(new Error('MaxQ is handling too many tool calls right now.'), {
+            code: 'busy', next: 'Retry in a few seconds.',
+          });
+        }
         const input = tool.schema.parse(args ?? {});
         if (name === 'fork' && supportsFormElicitation(server, ctx)) {
           const resp = inputResponse(ctx?.mcpReq?.inputResponses, 'confirm_fork');
@@ -276,7 +319,7 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
             throw new Error('Profile target changed. Restart MCP to load the new scope.');
           config.key = current.key;
         }
-        const result = compact(name, await tool.call(input));
+        const result = compact(name, await (slot ? hostedReads.run(slot, () => tool.call(input)) : tool.call(input)));
         const text = JSON.stringify(result);
         if (Buffer.byteLength(text) > 64000) {
           const hint = {
@@ -301,6 +344,8 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
         else if (hosted && problem.status === 403)
           problem.message = 'Check the approved namespace. Reconnect only if the user wants a different scope.';
         return { isError: true, content: [{ type: 'text', text: JSON.stringify(problem) }] };
+      } finally {
+        slot?.release();
       }
     });
   }
@@ -309,9 +354,12 @@ export function createMcpServer(config, reload, { hosted = false, skills } = {})
 
 export async function createHostedMcpHandler(resolveConfig) {
   const skills = await loadBundledSkills();
+  const gate = toolGate(hostedLimits);
   return createMcpHandler(async ctx => {
-    const config = await resolveConfig(ctx);
-    return createMcpServer(config, undefined, { hosted: true, skills });
+    const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
+    // Count per user connection. Several users may share one OAuth client registration.
+    const admit = () => gate(ctx.authInfo?.extra?.grant);
+    return createMcpServer(config, undefined, { hosted: true, skills, admit });
   });
 }
 

@@ -56,7 +56,39 @@ function serverError(text) {
   return {};
 }
 
+// Hosted MCP passes a slot that caps each response and counts its bytes against a budget
+// shared by every tool call in the process. Local clients read responses whole.
+async function readBody(response, slot) {
+  if (!slot) return response.text().catch(() => '');
+  const tooLarge = () => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
+    code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
+  });
+  if (Number(response.headers.get('content-length')) > slot.limit) {
+    await response.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  const chunks = [];
+  let size = 0;
+  try {
+    // Leaving the loop early cancels the stream, so the rest is never buffered.
+    for await (const chunk of response.body ?? []) {
+      size += chunk.byteLength;
+      if (size > slot.limit) throw tooLarge();
+      if (!slot.take(chunk.byteLength)) throw fail('MaxQ is reading too much data for other calls right now.', {
+        code: 'busy', next: 'Retry in a few seconds.',
+      });
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error.code === 'too_large' || error.code === 'busy') throw error;
+    return ''; // Same as a failed text(): the caller reports an invalid or failed response.
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 export async function request(config, path, { query, body, uncertain } = {}) {
+  const slot = config.reads?.();
+  if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
   const response = await fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
@@ -66,7 +98,7 @@ export async function request(config, path, { query, body, uncertain } = {}) {
     throw fail(uncertain || 'Could not reach MaxQ. Check the API origin and network access from this machine.',
       { code: error.name === 'TimeoutError' ? 'timeout' : 'unreachable' });
   });
-  const text = await response.text().catch(() => '');
+  const text = await readBody(response, slot);
   if (!response.ok) {
     const status = response.status;
     const { code, detail } = serverError(text);

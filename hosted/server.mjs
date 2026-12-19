@@ -295,6 +295,11 @@ export function createHosted(options) {
     },
   );
   app.post('/mcp', express.json({ limit: '64kb' }), async (req, res, next) => {
+    // One request, one message: a batch would run many tool calls under a single rate-limit hit.
+    if (Array.isArray(req.body)) {
+      return res.status(400).json({ jsonrpc: '2.0', id: null,
+        error: { code: -32600, message: 'Batch requests are not supported. Send one JSON-RPC message per request.' } });
+    }
     try {
       const authInfo = req.auth;
       delete req.auth;

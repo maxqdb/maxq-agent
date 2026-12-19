@@ -242,7 +242,8 @@ export function createProvider({ database, encryptionKey, resource, dashboard, a
       // A successful read near the end of an access token's life counts as activity too.
       const expires = Math.min(row.deadline, clock() + idleLimit);
       if (expires > row.expires) run('UPDATE grants SET expires=? WHERE id=?', expires, row.id);
-      return { token, clientId: row.client, scopes: [scope], expiresAt: row.access_exp, resource, extra: { config } };
+      return { token, clientId: row.client, scopes: [scope], expiresAt: row.access_exp, resource,
+        extra: { config, grant: row.id } };
     },
   };
 }

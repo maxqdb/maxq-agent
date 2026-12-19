@@ -163,6 +163,11 @@ async function hostedServer(t, { clock } = {}) {
   return { api, origin, register, authorize, token, consent, allow, exchange, handleOf, connect, mcp, db, rows, restart };
 }
 
+const toolError = result => {
+  assert.equal(result.isError, true);
+  return JSON.parse(result.content[0].text);
+};
+
 test('a flood from one address is throttled on register, authorize and token', async t => {
   const h = await hostedServer(t);
   const attacker = '203.0.113.7';
@@ -288,4 +293,84 @@ test('a client without consent expires after an hour, unless a request is in pro
   assert.equal(refreshed.status, 200);
   await h.restart();
   assert.equal(h.rows('clients', 'id=?', waiting.client_id), 1);
+});
+
+test('tool calls cannot fan out or buffer unbounded data', async t => {
+  const h = await hostedServer(t);
+  const user = await h.connect('192.0.2.40');
+  const client = await h.mcp('192.0.2.40', user.access_token);
+
+  const batch = await fetch(h.origin + '/mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + user.access_token, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'x-forwarded-for': '192.0.2.40' },
+    body: JSON.stringify(Array.from({ length: 3 }, (_, id) => ({ jsonrpc: '2.0', id, method: 'tools/call',
+      params: { name: 'stats', arguments: {} } }))),
+  });
+  assert.equal(batch.status, 400);
+  assert.equal((await batch.json()).error.code, -32600);
+
+  // Hold every stats call open until released.
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let waiting = 0;
+  h.api.routes['/v1/namespaces/ns/stats'] = async (req, res) => {
+    waiting++;
+    await held;
+    res.end(JSON.stringify({ namespace: 'ns', run_count: 1 }));
+  };
+  const arrived = async n => { while (waiting < n) await new Promise(resolve => setTimeout(resolve, 10)); };
+  const stats = c => c.callTool({ name: 'stats', arguments: {} });
+  // One connection gets 8 calls at a time.
+  const first = Array.from({ length: 8 }, () => stats(client));
+  await arrived(8);
+  assert.equal(toolError(await stats(client)).error, 'busy');
+  // The process serves 32 at a time across all connections.
+  const others = [];
+  for (let i = 0; i < 4; i++) {
+    const other = await h.connect('192.0.2.' + (41 + i));
+    others.push(await h.mcp('192.0.2.' + (41 + i), other.access_token));
+  }
+  const rest = others.slice(0, 3).flatMap(c => Array.from({ length: 8 }, () => stats(c)));
+  await arrived(32);
+  assert.equal(toolError(await stats(others[3])).error, 'busy');
+  release();
+  for (const result of await Promise.all([...first, ...rest])) assert.equal(result.structuredContent.run_count, 1);
+  assert.equal((await stats(others[3])).structuredContent.run_count, 1);
+
+  // A response over 4 MB is refused, with or without Content-Length, and the rest is never read.
+  const big = recordBody(5 * 2 ** 20);
+  for (const declared of [true, false]) {
+    h.api.routes['/v1/s3/record'] = (req, res) => {
+      if (declared) return res.end(big);
+      res.write(big); // Chunked, so the size is known only while reading.
+      res.end();
+    };
+    const tooLarge = toolError(await client.callTool({ name: 'replay', arguments: { run: '7', step: 0 } }));
+    assert.equal(tooLarge.error, 'too_large');
+  }
+
+  // Calls in flight share 5 MB of response bytes. While one call holds about 3.9 MB, another
+  // call's 3 MB read fails fast instead of waiting.
+  const large = recordBody(3.9 * 2 ** 20), three = recordBody(3 * 2 ** 20);
+  let finish, sent;
+  const finished = new Promise(resolve => { finish = resolve; });
+  const firstSent = new Promise(resolve => { sent = resolve; });
+  let reads = 0;
+  h.api.routes['/v1/s3/record'] = async (req, res) => {
+    if (reads++) return res.end(three);
+    if (!res.write(large.subarray(0, -1))) await once(res, 'drain');
+    sent();
+    await finished;
+    res.end(large.subarray(-1));
+  };
+  const slow = client.callTool({ name: 'replay', arguments: { run: '7', step: 0 } });
+  await firstSent;
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(toolError(await others[0].callTool({ name: 'replay', arguments: { run: '7', step: 0 } })).error, 'busy');
+  finish();
+  assert.equal((await slow).structuredContent.step.step_idx, 0);
+  // Every slot and byte is released afterwards.
+  h.api.routes['/v1/s3/record'] = (req, res) => res.end(three);
+  assert.equal((await client.callTool({ name: 'replay', arguments: { run: '7', step: 0 } })).structuredContent.step.step_idx, 0);
 });
