@@ -1,5 +1,3 @@
-<img src="./wordmark.svg" width="84" alt="MaxQ">
-
 # MaxQ MCP server and CLI
 
 Query, inspect, and fork AI agent trajectories stored in MaxQ over MCP or from the command line.
