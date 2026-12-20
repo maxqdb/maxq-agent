@@ -59,6 +59,8 @@ To run the full server contract against a local `maxq-server` binary:
 MAXQ_SERVER_BIN=/path/to/maxq-server npm test
 ```
 
+`npm run test:hosted` runs the hosted OAuth and MCP server over HTTP against a stub API, including registration floods and a database left by the previous release. `npm run test:hosted:dashboard` runs the full consent flow through the dashboard. Set `MAXQ_DASHBOARD_DIR` to its directory and `MAXQ_SERVER_BIN` to a matching server build.
+
 Set `MAXQ_REQUIRE_SERVER=1` before releases so a missing binary fails the test suite instead of skipping.
 
 ## License
