@@ -1,35 +1,49 @@
 <img src="./wordmark.svg" width="84" alt="MaxQ">
 
-Connect your agent to MaxQ over Streamable HTTP.
+# MaxQ MCP server and CLI
+
+Query, inspect, and fork AI agent trajectories stored in MaxQ over MCP or from the command line.
+
+## Hosted MCP
+
+Connect Antigravity, Claude Code, Cursor, Codex, VS Code, ChatGPT, or any MCP client that supports OAuth 2.1 over Streamable HTTP.
 
 ```text
 https://mcp.maxquery.dev/mcp
 ```
 
-Sign in and try this prompt.
+Sign in, approve read access to your account or a single project, and try this prompt.
 
 > Check MaxQ stats. Replay the first failed run you find. Where did it go wrong?
 
 A successful `stats` call confirms access, even with zero runs.
 
-[CLI](cli/README.md) · [Local MCP](mcp/README.md) · [Skill](skills/maxq/SKILL.md) · [agent.md](https://app.maxquery.dev/agent.md)
+## Local MCP
 
-### discover operations
+Use `@maxqdb/mcp` over stdio for clients without OAuth, write profiles with `fork`, or tenant `audit` and `usage` access. Local MCP clients also expose `maxq://guide`, `maxq://operations`, and `maxq://runs/{run}`.
 
-Inspect a saved CLI profile offline.
+See [Local MCP setup](mcp/README.md).
+
+## CLI
+
+Use `@maxqdb/cli` (`maxq-agent`) to script queries, inspect steps, and share saved profiles with the local MCP server. Inspect any saved profile offline before hitting the API.
 
 ```sh
 maxq-agent lab help
 maxq-agent lab schema search
 ```
 
-Local MCP clients can read `maxq://operations`. Both interfaces show only the operations available to the profile.
+Both interfaces show only the operations allowed by the active profile. See [CLI guide](cli/README.md) and [shell completions](cli/README.md#completion).
 
-[All operations](skills/maxq/references/operations.md) · [Shell completions](cli/README.md#completion)
+## Agent skill
 
-### develop locally
+The bundled skill in [skills/maxq/SKILL.md](skills/maxq/SKILL.md) teaches agents how to pick the right tool, write query filters, and handle untrusted trajectory text. Hosted and local MCP servers expose it as `skill://maxq/SKILL.md` and `maxq://guide`. The generated parameter reference lives in [skills/maxq/references/operations.md](skills/maxq/references/operations.md).
 
-Use Node.js 22.22.2+, 24.15+ or 26+ and npm. Tests run without a MaxQ account.
+More setup details live at [agent.md](https://app.maxquery.dev/agent.md).
+
+## Develop locally
+
+Requires Node.js 22.22.2+, 24.15+, or 26+ and npm. Offline contract tests run without a MaxQ account.
 
 ```sh
 npm ci --ignore-scripts
@@ -37,14 +51,16 @@ npm test
 npm run build
 ```
 
-Both packages are written to `dist/`. Run `npm run generate` after changing an operation schema.
+`npm run build` writes the `@maxqdb/cli` and `@maxqdb/mcp` tarballs to `dist/`. After changing an operation schema, run `npm run generate` to refresh the bundled operation reference.
 
-### server verification
-
-Run both clients against a temporary local store.
+To run the full server contract against a local `maxq-server` binary:
 
 ```sh
 MAXQ_SERVER_BIN=/path/to/maxq-server npm test
 ```
 
-Before each release, test the production server build with `MAXQ_REQUIRE_SERVER=1` so a missing binary fails the check.
+Set `MAXQ_REQUIRE_SERVER=1` before releases so a missing binary fails the test suite instead of skipping.
+
+## License
+
+Licensed under the [MIT License](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and [SECURITY.md](SECURITY.md) to report vulnerabilities.

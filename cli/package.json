@@ -1,27 +1,39 @@
 {
   "name": "@maxqdb/cli",
+  "description": "Command-line client and agent skill for MaxQ trajectories.",
   "type": "module",
+  "license": "MIT",
+  "private": true,
+  "homepage": "https://maxquery.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maxqdb/maxq-agent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/maxqdb/maxq-agent/issues"
+  },
+  "keywords": [
+    "maxq",
+    "trajectories",
+    "agent",
+    "cli",
+    "rl"
+  ],
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "bin": {
     "maxq-agent": "cli/cli.mjs"
   },
+  "files": [
+    "cli/",
+    "shared/",
+    "skills/",
+    "LICENSE",
+    "README.md"
+  ],
   "dependencies": {
     "@inquirer/password": "^6.0.0",
     "zod": "^4.6.7"
-  },
-  "license": "UNLICENSED",
-  "description": "Command-line client and agent skill for MaxQ trajectories.",
-  "homepage": "https://maxquery.dev",
-  "keywords": [
-    "maxq",
-    "trajectories",
-    "cli"
-  ],
-  "private": true,
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/maxqdb/maxq-agent.git"
   }
 }

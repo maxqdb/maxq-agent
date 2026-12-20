@@ -24,8 +24,11 @@ jobs:
       - run: |
           for file in dist/*.tgz; do
             test "$(wc -c < "$file")" -le 32768
+            tar -tzf "$file" | grep -qx 'package/LICENSE'
+            tar -tzf "$file" | grep -qx 'package/README.md'
             tar -xOf "$file" package/package.json | jq -e '
               .private == true and
+              .license == "MIT" and
               ([(.dependencies, .optionalDependencies, .peerDependencies) | keys?] | flatten | sort) ==
               (if .name == "@maxqdb/cli" then ["@inquirer/password","zod"]
                else ["@inquirer/password","@modelcontextprotocol/server","zod"] end)'
