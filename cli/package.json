@@ -2,7 +2,7 @@
   "name": "@maxqdb/cli",
   "description": "Command-line client and agent skill for MaxQ trajectories.",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "private": true,
   "homepage": "https://maxquery.dev",
   "repository": {

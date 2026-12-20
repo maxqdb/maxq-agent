@@ -35,4 +35,4 @@ MAXQ_SERVER_BIN=/path/to/maxq-server npm test
 
 ## License
 
-By contributing to this repository, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE).
+By contributing to this repository, you agree that your contributions will be licensed under the [MIT License](LICENSE).

@@ -63,4 +63,4 @@ Set `MAXQ_REQUIRE_SERVER=1` before releases so a missing binary fails the test s
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and [SECURITY.md](SECURITY.md) to report vulnerabilities.
+Licensed under the [MIT License](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and [SECURITY.md](SECURITY.md) to report vulnerabilities.

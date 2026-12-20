@@ -28,7 +28,7 @@ jobs:
             tar -tzf "$file" | grep -qx 'package/README.md'
             tar -xOf "$file" package/package.json | jq -e '
               .private == true and
-              .license == "Apache-2.0" and
+              .license == "MIT" and
               ([(.dependencies, .optionalDependencies, .peerDependencies) | keys?] | flatten | sort) ==
               (if .name == "@maxqdb/cli" then ["@inquirer/password","zod"]
                else ["@inquirer/password","@modelcontextprotocol/server","zod"] end)'

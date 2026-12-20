@@ -2,7 +2,7 @@
   "name": "@maxqdb/mcp",
   "description": "Local MCP server for MaxQ trajectories, usage, and audit logs.",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "private": true,
   "homepage": "https://maxquery.dev",
   "repository": {
