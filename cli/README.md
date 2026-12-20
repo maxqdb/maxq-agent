@@ -1,8 +1,10 @@
-### maxq cli
+# MaxQ CLI
 
-Search failed runs, inspect a step, or count outcomes from the terminal.
+Search failed runs, inspect individual steps, or count outcomes from the terminal.
 
-Run from the repository root with Node.js 22.22.2+, 24.15+ or 26+.
+## Install
+
+Build and install from the repository root with Node.js 22.22.2+, 24.15+, or 26+.
 
 ```sh
 npm ci --ignore-scripts
@@ -10,9 +12,9 @@ npm run build -- cli
 npm install -g --ignore-scripts ./dist/maxqdb-cli-0.2.0.tgz
 ```
 
-### find a failed run
+## Find a failed run
 
-Create a read key in [Keys](https://app.maxquery.dev/keys). Replace `my-corpus` with its corpus and enter the key at the hidden prompt. `lab` names the local profile.
+Create a read key in [Keys](https://app.maxquery.dev/keys). Replace `my-corpus` with your corpus name and enter the key at the hidden prompt. `lab` names the local profile.
 
 ```sh
 maxq-agent connect lab https://api.maxquery.dev read my-corpus
@@ -23,35 +25,35 @@ maxq-agent lab stats
 maxq-agent lab search '{"status":"Failed","limit":5}'
 ```
 
-Copy a run ID from the results. Replace `RUN_ID` below to see the step outline and then the first step.
+Copy a run ID from the results and replace `RUN_ID` below to print the step outline, then the first step.
 
 ```sh
 maxq-agent lab replay '{"run":"RUN_ID"}'
 maxq-agent lab replay '{"run":"RUN_ID","step":0}'
 ```
 
-### scripts
+## Scripts
 
-Operations write JSON to stdout. Errors go to stderr and exit with status 1.
+Operations write JSON to stdout. Errors write JSON to stderr and exit with status 1.
 
 ```sh
 maxq-agent lab query '{"limit":0,"group":"status"}'
 maxq-agent lab schema
 ```
 
-The first command counts runs by status. The second prints the input schema for every operation available to the profile.
+The first command counts runs by status. The second prints the JSON Schema for every operation available to the profile.
 
-### profiles
+## Profiles
 
-The CLI and local MCP server share plaintext profiles in `~/.config/maxq` with owner-only permissions on Unix. Replace a key with `maxq-agent lab renew`.
+The CLI and local MCP server share plaintext profiles in `~/.config/maxq` with owner-only permissions (`0600`) on Unix. Rotate a key with `maxq-agent lab renew`.
 
-To avoid saving a profile, inject `MAXQ_URL`, `MAXQ_API_KEY`, `MAXQ_MODE` and `MAXQ_NAMESPACE` through your secret manager. Use `maxq-agent env stats` for a read or write key. For audit access, omit `MAXQ_NAMESPACE` and run `maxq-agent env usage`.
+To run without saving a profile on disk, inject `MAXQ_URL`, `MAXQ_API_KEY`, `MAXQ_MODE`, and `MAXQ_NAMESPACE` from your secret manager. Run `maxq-agent env stats` for read or write keys. For audit keys, omit `MAXQ_NAMESPACE` and run `maxq-agent env usage`.
 
-Run `maxq-agent skill` to print the bundled agent instructions. See [agent.md](https://app.maxquery.dev/agent.md) for setup.
+Run `maxq-agent skill` to print the bundled agent guide. See [agent.md](https://app.maxquery.dev/agent.md) for setup details.
 
-### discover operations
+## Discover operations
 
-`maxq-agent profiles` lists saved profile names. Inspect the available operations and their inputs without making an API request.
+`maxq-agent profiles` lists saved profile names. Inspect available operations and input schemas offline without calling the API.
 
 ```sh
 maxq-agent lab help
@@ -60,9 +62,9 @@ maxq-agent lab schema search
 maxq-agent lab skill
 ```
 
-The last command prints the guide and the operation reference for this profile. After changing an operation schema, run `npm run generate` to refresh the bundled reference.
+`maxq-agent lab skill` prints the agent guide followed by the operation reference scoped to that profile. After editing an operation schema, run `npm run generate` to update the bundled reference.
 
-### completion
+## Completion
 
 Add the line for your shell to its startup file. In Zsh, load completion after `compinit`.
 
@@ -72,6 +74,6 @@ Add the line for your shell to its startup file. In Zsh, load completion after `
 | Zsh | `source <(maxq-agent completion zsh)` |
 | Fish | `maxq-agent completion fish \| source` |
 
-### errors
+## Errors
 
-Read `hint` for the next step. A transient read failure can set `retryable` to `true`. Never retry a fork automatically. If its outcome is uncertain, check the child ID before trying again and reuse the same `child_run_id`.
+Read `hint` for the recovery step. Transient read failures set `retryable` to `true`. Never retry `fork` automatically. If a fork outcome is uncertain, check for the child run ID first and reuse the same `child_run_id` for any manual retry.

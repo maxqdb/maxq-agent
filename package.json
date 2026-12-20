@@ -3,6 +3,22 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://maxquery.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maxqdb/maxq-agent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/maxqdb/maxq-agent/issues"
+  },
+  "keywords": [
+    "maxq",
+    "trajectories",
+    "agent",
+    "mcp",
+    "cli"
+  ],
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
@@ -21,6 +37,5 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.6.0"
-  },
-  "license": "UNLICENSED"
+  }
 }
