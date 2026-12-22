@@ -10,7 +10,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createHostedMcpHandler } from './hosted/mcp.mjs';
 import { bytes, step } from './integration/records.mjs';
-import { remaining } from './shared/remaining.mjs';
+import { remaining } from './shared/operations.mjs';
 
 const root = import.meta.dirname;
 const ids = Array.from({ length: 100 }, () => randomUUID()).sort();
@@ -19,8 +19,10 @@ const tokenizer = { name: 'utf8-bytes', vocab_size: 256, chat_template_hash: nul
 const idTokens = n => n * 39 / 1.7; // A quoted UUID and its comma.
 const near = (got, want, slack = 0.05) => assert.ok(Math.abs(got - want) <= want * slack + 2, `${got} is not near ${want}`);
 
-async function setup(t, api) {
+async function setup(t, api, mode = 'read') {
+  let requests = 0;
   const server = createServer(async (req, res) => {
+    requests++;
     let text = '';
     for await (const chunk of req) text += chunk;
     const url = new URL(req.url, 'http://api');
@@ -30,7 +32,7 @@ async function setup(t, api) {
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   const env = { PATH: process.env.PATH, MAXQ_URL: 'http://127.0.0.1:' + server.address().port,
-    MAXQ_MODE: 'read', MAXQ_NAMESPACE: 'sample', MAXQ_API_KEY: 'example' };
+    MAXQ_MODE: mode, MAXQ_API_KEY: 'example', ...(mode === 'read' ? { MAXQ_NAMESPACE: 'sample' } : {}) };
   const client = new Client({ name: 'test', version: '1' });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), 'env'], env }));
   t.after(() => client.close());
@@ -40,7 +42,9 @@ async function setup(t, api) {
   };
   // Both clients cut the same rows. The MCP server measures its shorter rows, so only its size is returned.
   return async (name, args = {}, { mcpOnly = false } = {}) => {
+    requests = 0;
     const result = await client.callTool({ name, arguments: args });
+    assert.equal(requests, 1, name + ' must size its reply without another request');
     const data = JSON.parse(result.content[0].text);
     const left = parse(result.content.at(-1).text);
     if (!mcpOnly) {
@@ -58,44 +62,39 @@ async function setup(t, api) {
 }
 
 test('sizes follow what the text is made of', () => {
-  assert.deepEqual(remaining(), { count: 0, line: 'tokens remaining: 0' });
-  assert.equal(remaining({}, { cut: 'word '.repeat(68) }).count, 100);
-  assert.equal(remaining({}, { cut: '12345'.repeat(34) }).count, 100);
-  assert.equal(remaining({ rows: [] }, { rows: { rows: 9 }, more: true }).line, 'tokens remaining: 0+');
-  assert.equal(remaining({ rows: ['a'] }, { rows: { rows: -5 } }).count, 0);
+  assert.equal(remaining(), 'tokens remaining: 0');
+  assert.equal(remaining({}, { cut: 'word '.repeat(68) }), 'tokens remaining: 100');
+  assert.equal(remaining({}, { cut: '12345'.repeat(34) }), 'tokens remaining: 100');
+  assert.equal(remaining({ rows: [] }, { rows: { rows: 9 }, more: true }), 'tokens remaining: 0+');
+  assert.equal(remaining({ rows: ['a'] }, { rows: { rows: -5 } }), 'tokens remaining: 0');
 });
 
 test('a page of hits, run IDs or groups counts the rows after it', async t => {
-  let counts = true;
   const hit = i => ({ run_id: ids[i], model_id: 'm', status: 'Failed', step_count: 1, total_tokens: 1, score: 1 });
   const call = await setup(t, (path, { query: q, ...body }) => {
     if (path === 's3/record/search') return { hits: ids.map((_, i) => hit(i)).slice(body.offset, body.offset + body.limit) };
-    // Both forms of a cursor: the count of a query alone, and the count that ignores after_id.
-    const last = q.filter?.all?.at(-1)?.field;
-    if (last?.[0] === 'id') return { ...empty, count: ids.filter(id => id > last[2]).length, run_ids: [] };
     if (q.group) return { ...empty, count: 100, run_ids: [], groups: ids.slice(0, 40).map(key => ({ key, stats: { runs: 1 } })) };
-    if (!counts && q.limit === 0) return null;
-    return { ...empty, count: 100, run_ids: ids.filter(id => !q.after_id || id > q.after_id).slice(0, q.limit),
+    // The count ignores after_id. Some servers also report how many runs follow it.
+    const after = ids.filter(id => !q.after_id || id > q.after_id);
+    return { ...empty, count: 100, ...(q.order === 'id' ? { remaining_count: after.length } : {}), run_ids: ids.filter(id => !q.after_id || id > q.after_id).slice(0, q.limit),
       ...(q.context ? { context: [{ id: ids[0], excerpts: [{ step: 0, text: 'x', truncated: q.context < 10 }] }] } : {}),
       ...(q.top_errors ? { top_errors: { errors: Array.from({ length: q.error_min_runs }, () => ({ signature: 'e' })) } } : {}) };
   });
   const search = await call('search', { limit: 10, offset: 20 });
-  near(search.count, 70 * Buffer.byteLength(JSON.stringify(search.data.hits)) / 10 / 3.4);
-  assert.equal(search.more, false);
-  assert.equal((await call('search', { limit: 10, offset: 90 })).count, 0);
-  // Without a count, one more hit is known to exist and no more is claimed.
-  counts = false;
-  const unknown = await call('search', { limit: 10 });
-  assert.equal(unknown.more, true);
-  near(unknown.count, Buffer.byteLength(JSON.stringify(unknown.data.hits)) / 10 / 3.4);
-  counts = true;
+  // One more hit is known to exist, and no more is claimed.
+  assert.equal(search.more, true);
+  near(search.count, Buffer.byteLength(JSON.stringify(search.data.hits)) / 10 / 3.4);
+  const last = await call('search', { limit: 10, offset: 90 });
+  assert.deepEqual([last.count, last.more], [0, false]);
 
   near((await call('query', { limit: 10 })).count, idTokens(90));
   const later = await call('query', { limit: 10, after_id: ids[49] });
-  near(later.count, idTokens(40));
-  assert.equal(later.more, false);
-  assert.equal((await call('query', { limit: 10, after_id: ids[89] })).count, 0);
-  assert.equal((await call('query', { limit: 10, after_id: ids[94] })).count, 0);
+  assert.deepEqual([later.count, later.more], [0, true]);
+  const counted = await call('query', { limit: 10, after_id: ids[49], order: 'id' });
+  near(counted.count, idTokens(40));
+  assert.equal(counted.more, false);
+  const short = await call('query', { limit: 10, after_id: ids[94] });
+  assert.deepEqual([short.count, short.more], [0, false]);
   assert.equal((await call('query', { limit: 0 })).count, 0); // No run IDs were asked for.
 
   const groups = await call('query', { limit: 0, group: 'tag.task', group_limit: 10, group_offset: 20 });
@@ -137,8 +136,15 @@ test('an outline counts unlisted steps, a message its cut text, and a refused re
   const refused = await call('replay', { run, step: 2, tokens: true }, { mcpOnly: true });
   assert.equal(refused.data.error, 'too_large');
   near(refused.count, (40000 * 3 + 8000) / 1.7);
+  assert.equal((await call('model_input', { run, step: 1 })).count, 0);
   const missing = await call('replay', { run, step: 900 });
   assert.deepEqual([missing.data.error, missing.count, missing.more], ['invalid_step', 0, false]);
+});
+
+test('a full audit page may not be the last', async t => {
+  const call = await setup(t, () => ({ records: ids.slice(0, 5).map(subject => ({ subject })) }), 'audit');
+  assert.deepEqual([(await call('audit', { limit: 5 })).more, (await call('audit', { limit: 6 })).more], [true, false]);
+  assert.equal((await call('usage')).count, 0);
 });
 
 test('a hosted namespace list counts the names after the page', async t => {

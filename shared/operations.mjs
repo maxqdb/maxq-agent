@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { UNSEEN } from './remaining.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
 const runId = z.string().regex(/^(?:[0-9]{1,39}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$/,
@@ -14,11 +13,27 @@ const predicate = z.looseObject({});
 export const namespaceId = z.string().max(128).regex(/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/)
   .refine(s => !s.includes('..') && !s.split('/').includes('.'));
 
-// Strip ANSI terminal escapes and hidden Unicode bidi/format overrides from untrusted trajectory text.
+// Strip ANSI escapes and hidden bidi overrides from untrusted trajectory text.
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const HIDDEN_BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]/g;
 export function sanitizeText(value) {
   return typeof value === 'string' ? value.replace(ANSI_ESCAPE, '').replace(HIDDEN_BIDI, '') : value;
+}
+
+// What a reply left out: rows available per result field, cut text, refused bytes, and more if that is a minimum.
+export const UNSEEN = Symbol('unseen');
+
+// Bytes per token, measured with two public tokenizers on real replies: 3.0-3.7, and 1.7-1.9 for lists of IDs.
+const tokens = text => Buffer.byteLength(text) / (text.match(/\d/g)?.length > text.length / 4 ? 1.7 : 3.4);
+
+// Sizes unseen rows like the average shown row. This is not the caller's own budget.
+export function remaining(shown, { rows = {}, cut = '', bytes = 0, more } = {}) {
+  let left = tokens(cut) + bytes / 3.4;
+  for (const [field, available] of Object.entries(rows)) {
+    const page = shown[field];
+    if (page?.length) left += Math.max(0, available - page.length) * tokens(JSON.stringify(page)) / page.length;
+  }
+  return `tokens remaining: ${Math.ceil(left)}${more ? '+' : ''}`;
 }
 
 export const targetSettings = z.object({
@@ -54,7 +69,7 @@ function fail(message, fields) {
   return Object.assign(new Error(message), fields);
 }
 
-// The server explains rejected input. Its text may quote request data, so bound it and keep it separate.
+// Server text may quote request data, so bound it and keep it separate.
 function serverError(text) {
   try {
     const { code, message } = JSON.parse(text);
@@ -64,8 +79,7 @@ function serverError(text) {
   return {};
 }
 
-// Hosted MCP passes a slot that caps each response and counts its bytes against a budget
-// shared by every tool call in the process. Local clients read responses whole.
+// Hosted MCP passes a slot that caps each response and all responses in flight. Local clients read them whole.
 async function readBody(response, slot) {
   if (!slot) return response.text().catch(() => '');
   const tooLarge = bytes => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
@@ -79,7 +93,7 @@ async function readBody(response, slot) {
   const chunks = [];
   let size = 0;
   try {
-    // Leaving the loop early cancels the stream, so the rest is never buffered.
+    // Leaving the loop early cancels the stream.
     for await (const chunk of response.body ?? []) {
       size += chunk.byteLength;
       if (size > slot.limit) throw tooLarge(size);
@@ -90,19 +104,19 @@ async function readBody(response, slot) {
     }
   } catch (error) {
     if (error.code === 'too_large' || error.code === 'busy') throw error;
-    return ''; // Same as a failed text(): the caller reports an invalid or failed response.
+    return ''; // The caller reports a failed response.
   }
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-export async function request(config, path, { query, body, uncertain, timeout = 90000 } = {}) {
+export async function request(config, path, { query, body, uncertain } = {}) {
   const slot = config.reads?.();
   if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
   const response = await fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(timeout),
+    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(90000),
   }).catch(error => {
     const timedOut = error.name === 'TimeoutError';
     throw fail(
@@ -120,7 +134,7 @@ export async function request(config, path, { query, body, uncertain, timeout = 
   if (!response.ok) {
     const status = response.status;
     const { code, detail } = serverError(text);
-    // A route this server does not serve answers 404 with no body. A missing run or namespace explains itself.
+    // An unserved route answers 404 with no body.
     if (status === 404 && !code) throw fail('This MaxQ server does not serve this operation. ' +
       'Check that the API origin points to maxq-server and update the MaxQ tools.', { code: 'unsupported', status });
     if (uncertain && (status === 408 || status >= 500)) throw fail(uncertain, { code: code || 'http_' + status, status });
@@ -143,18 +157,6 @@ const hex = bytes => Array.isArray(bytes) ? Buffer.from(bytes).toString('hex') :
 function tidyRun(meta) {
   if (!meta?.tokenizer) return meta;
   return { ...meta, tokenizer: { ...meta.tokenizer, tokenizer_hash: hex(meta.tokenizer.tokenizer_hash) } };
-}
-
-// The same conditions as POST s3/record/search, written as query predicates.
-function searchTerms(args, since, until) {
-  const field = (name, op, value) => value === undefined ? [] : [{ field: [name, op, value] }];
-  return [
-    ...field('status', 'eq', args.status), ...field('model', 'eq', args.model_id), ...field('dataset', 'eq', args.dataset),
-    ...field('parent', 'eq', args.parent_run_id), ...field('reward', 'ge', args.min_reward), ...field('reward', 'le', args.max_reward),
-    ...Object.entries(args.tags ?? {}).flatMap(([key, value]) => field('tag.' + key, 'eq', value)),
-    ...field('created_at_ns', 'ge', since && JSON.rawJSON(since)), ...field('created_at_ns', 'lt', until && JSON.rawJSON(until)),
-    ...(args.tool_name ? [{ step: { all: field('call', 'eq', args.tool_name) } }] : []),
-  ];
 }
 
 // Time-ordered UUIDv7, the same child ID format as the Python SDK.
@@ -205,21 +207,15 @@ function stepView(step, idx, offset, tokenizer, tokens) {
   const { role, timestamp_ns, latency_us, reward, tool_calls, attributes } = step;
   const view = { step_idx: idx, role, token_offset: offset, token_len: step.tokens.length,
     timestamp_ns, latency_us, reward, tool_calls, attributes };
-  // Byte-level runs carry their text in the token IDs; other runs may store text in chat attributes.
-  if (tokenizer?.name === 'utf8-bytes' && step.tokens.every(t => t < 256)) {
-    const text = Buffer.from(step.tokens).toString('utf8');
+  // Byte-level runs carry text in token IDs, others in chat attributes.
+  const text = tokenizer?.name === 'utf8-bytes' && step.tokens.every(t => t < 256)
+    ? Buffer.from(step.tokens).toString('utf8') : extractChatAttrText(attributes);
+  if (text !== undefined) {
     view.text = text.slice(0, 8000);
     view.text_truncated = text.length > 8000;
     view[UNSEEN] = text.slice(8000);
-  } else {
-    const attrText = extractChatAttrText(attributes);
-    if (attrText) {
-      view.text = attrText.slice(0, 8000);
-      view.text_truncated = attrText.length > 8000;
-      view[UNSEEN] = attrText.slice(8000);
-    }
   }
-  // Avoid duplicating message JSON in attributes when decoded view.text already carries it.
+  // view.text already carries the message.
   if (view.text !== undefined && attributes && typeof attributes === 'object' && 'maxq.chat.message' in attributes) {
     const slim = { ...attributes };
     delete slim['maxq.chat.message'];
@@ -258,7 +254,7 @@ function messages(steps) {
 
 const copied = step => step.is_copied_context ?? step.copied_context ?? false;
 
-// Mirrors rebuild_model_input in the Python SDK: logged prompt IDs are returned as recorded, never retokenized.
+// Mirrors rebuild_model_input in the Python SDK. Logged prompt IDs are never retokenized.
 function modelInput(record, stepId, includeTokens) {
   if (record.atif == null) {
     throw fail('This run has no ATIF trajectory (standard engine run). Do not retry model_input on this run; call replay for zero-based engine steps instead.', {
@@ -266,7 +262,6 @@ function modelInput(record, stepId, includeTokens) {
       next: 'Call replay on this run (omit step for outline, or pass zero-based step).',
     });
   }
-  // Parse the stored document as recorded, keeping token IDs exact.
   const data = JSON.parse(record.atif);
   const steps = data.steps;
   if (stepId > steps.length + 1)
@@ -367,8 +362,7 @@ function formatFieldHint(issues) {
   return parts.length ? parts.join(' ') : undefined;
 }
 
-// Normalize unambiguous agent predicate shapes (object field form, status/role casing)
-// and record field diagnostics so zero-match results can give an exact hint.
+// Normalize unambiguous predicate shapes and record field problems for the zero-match hint.
 function normalizeExpr(expr, inStep = false, issues = makeFieldIssues()) {
   if (!expr || typeof expr !== 'object' || Array.isArray(expr)) return expr;
   const keys = Object.keys(expr);
@@ -578,11 +572,6 @@ const QUERY = 'Count, group, compare, diagnose failures, find cohorts, check div
 export function operations(config) {
   const api = (path, options) => request(config, path, options);
   const prefix = config.namespace;
-  // Count matches to size what a page left out. The page is already complete, so a slow or failed count is
-  // reported as unknown rather than delaying or failing it.
-  const countRuns = (history, terms) => api('s3/query', {
-    body: { prefix, history, query: { ...(terms.length ? { filter: { all: terms } } : {}), limit: 0 } }, timeout: 2000,
-  }).then(data => data.count, () => undefined);
   const tool = (title, description, fields, call, write = false) => ({
     title, description, schema: z.strictObject(fields), call, write,
   });
@@ -605,13 +594,7 @@ export function operations(config) {
       },
       async args => {
         const data = await api('enterprise/audit', { query: args });
-        // No count exists. After a full page, ask for one extra record to learn whether more match. The page itself is
-        // not cut from that reply, because servers differ on which end the extra record is added to.
-        const available = data.records?.length === args.limit
-          ? await api('enterprise/audit', { query: { ...args, limit: args.limit + 1 }, timeout: 2000 }).then(d => d.records.length, () => undefined)
-          : 0;
-        const unseen = { rows: { records: available ?? 0 }, more: available === undefined || available > args.limit };
-        return { ...data, [UNSEEN]: unseen, records: data.records?.map(r => ({ ...r, event_hash: hex(r.event_hash), prev_hash: hex(r.prev_hash) })) };
+        return { ...data, [UNSEEN]: { more: data.records?.length === args.limit }, records: data.records?.map(r => ({ ...r, event_hash: hex(r.event_hash), prev_hash: hex(r.prev_hash) })) };
       },
     ),
   };
@@ -654,11 +637,8 @@ export function operations(config) {
         if (until_ns) body.until_ns = JSON.rawJSON(until_ns);
         const data = await api('s3/record/search', { body });
         const hits = data.hits.slice(0, args.limit).map(tidyRun);
-        const full = data.hits.length > args.limit;
-        const total = full ? await countRuns(false, searchTerms(args, since_ns, until_ns)) : 0;
-        const known = !full || total - args.offset >= data.hits.length;
-        return { hits, next_offset: full ? args.offset + hits.length : null,
-          [UNSEEN]: { rows: { hits: known ? total - args.offset : data.hits.length }, more: !known } };
+        const more = data.hits.length > args.limit;
+        return { hits, next_offset: more ? args.offset + hits.length : null, [UNSEEN]: { rows: { hits: data.hits.length }, more } };
       },
     ),
     query: tool(
@@ -785,21 +765,16 @@ export function operations(config) {
             }
           }
           if (hintsList.length) out.hint = hintsList.join(' ');
-          // A short page is the last one. With limit 0 the caller asked for no run IDs. A native count ignores after_id,
-          // so count again from the end of the page.
-          const page = out.run_ids?.length ?? 0;
-          let available = page;
-          if (page && page === rest.limit) {
-            const after = { field: ['id', rest.order === '-id' ? 'lt' : 'gt', out.run_ids.at(-1)] };
-            available = after_id === undefined ? out.count : out.remaining_count ??
-              await countRuns(history, [...baseParts, after]).then(n => n === undefined ? n : n + page);
-          }
+          // A short page is the last one. count ignores after_id, so it cannot size later pages.
+          const page = out.run_ids?.length;
+          const full = page > 0 && page === rest.limit;
+          const left = after_id === undefined ? out.count : out.remaining_count;
+          const ids = full && left || page;
           out[UNSEEN] = {
-            rows: { run_ids: available ?? page, scores: available ?? page, context: available ?? page,
-              groups: (out.total_groups ?? 0) - group_offset },
-            // The server keeps the top 20 error lines and marks excerpts it shortened, without saying how much is left.
-            more: available === undefined || out.top_errors?.length >= 20 ||
-              Boolean(out.context?.some(entry => entry?.excerpts?.some(ex => ex.truncated))),
+            rows: { run_ids: ids, scores: ids, context: ids, groups: out.total_groups - group_offset },
+            // The server returns at most 20 errors.
+            more: (full && left === undefined) || out.top_errors?.length >= 20 ||
+              out.context?.some(c => c?.excerpts?.some(e => e.truncated)),
           };
           return out;
         } catch (error) {
@@ -889,7 +864,6 @@ export function operations(config) {
           };
 
           let selectedIndices;
-          let stepsTruncated = false;
           let eligibleSteps = totalSteps;
           if (start_step !== undefined || end_step !== undefined) {
             const lo = Math.min(start_step ?? 0, totalSteps);
@@ -900,14 +874,12 @@ export function operations(config) {
             }
             selectedIndices = range.slice(0, 200);
             eligibleSteps = range.length;
-            stepsTruncated = range.length > 200;
           } else if (failed_only) {
             const eligible = [...new Set([...priorityFail, ...(totalSteps ? [totalSteps - 1] : [])])].sort((a, b) => a - b);
             eligibleSteps = eligible.length;
             if (eligible.length > 200) {
               const withoutFinal = eligible.filter(i => i !== totalSteps - 1);
               selectedIndices = [...pickHeadTail(withoutFinal, 199), totalSteps - 1].sort((a, b) => a - b);
-              stepsTruncated = true;
             } else {
               selectedIndices = eligible;
             }
@@ -919,7 +891,6 @@ export function operations(config) {
             for (const idx of pickHeadTail(failRemaining, Math.max(0, 200 - reserved.size))) reserved.add(idx);
             for (let i = 0; i < totalSteps && reserved.size < 200; i++) reserved.add(i);
             selectedIndices = [...reserved].sort((a, b) => a - b);
-            stepsTruncated = selectedIndices.length < totalSteps;
           } else {
             selectedIndices = views.map((_, i) => i);
           }
@@ -938,7 +909,7 @@ export function operations(config) {
             return { entry, text: derivedHit || v.text, failed, paired: paired || Boolean(derivedHit) };
           });
 
-          // Allocate preview budget: final 2 steps first (never starved), then failed/paired (320c), then last 5, first 2, then middle.
+          // Spend the preview budget on the final 2 steps, then failed or paired, last 5, first 2, and the middle.
           let previewBytes = 0;
           const PREVIEW_BUDGET = 16000;
           const assignPreview = (item, maxChars, maxBytes) => {
@@ -973,7 +944,7 @@ export function operations(config) {
             ...(failedIndices.size ? { total_failed_steps: failedIndices.size } : {}),
             ...(failed_only && failedIndices.size === 0 ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
             steps: entries.map(x => x.entry),
-            steps_truncated: stepsTruncated,
+            steps_truncated: eligibleSteps > entries.length,
             [UNSEEN]: { rows: { steps: eligibleSteps } },
             ...(replayHint ? { hint: replayHint } : {}),
           };
@@ -1006,7 +977,7 @@ export function operations(config) {
         child_run_id: run.optional().describe('Reuse the ID from a failed attempt so a retry cannot fork twice.'),
       },
       async ({ run, step, child_run_id }) => {
-        // The engine fork copies steps but not the ATIF document, which would leave a child that cannot be rebuilt.
+        // The engine fork does not copy the ATIF document, so the child could not be rebuilt.
         const parent = await record(run).catch(error => {
           error.retryable = false;
           throw error;

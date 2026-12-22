@@ -10,8 +10,7 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
 import { reference } from '../shared/discovery.mjs';
-import { operations, failure, sanitizeText } from '../shared/operations.mjs';
-import { UNSEEN, remaining } from '../shared/remaining.mjs';
+import { UNSEEN, operations, failure, remaining, sanitizeText } from '../shared/operations.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -155,17 +154,13 @@ function compact(name, data) {
   return data;
 }
 
-const TOKENS_LINE = 'Every tool result ends with "tokens remaining: X": roughly how many tokens of that one answer were left out ' +
-  '(0 = the answer is complete, "+" = at least). It says nothing about your own token budget or context.';
+const TOKENS_LINE = 'Results end with "tokens remaining: X", the estimated tokens left out of that answer (0 = complete, + = at least), not your own budget.';
 
-// The JSON keeps its own text block, because clients parse it. Some clients show the model only structuredContent, so the
-// line is also its last field.
-function finish(text, left, structured) {
+// Some clients show the model only structuredContent, so it carries the line too.
+function finish(data, line, ok) {
   return {
-    content: [{ type: 'text', text }, { type: 'text', text: left.line }],
-    ...(structured
-      ? { structuredContent: { ...structured, tokens_remaining: left.count, tokens_remaining_line: left.line } }
-      : { isError: true }),
+    content: [data, line].map(x => ({ type: 'text', text: typeof x === 'string' ? x : JSON.stringify(x) })),
+    ...(ok ? { structuredContent: { ...data, tokens_remaining: parseInt(line.slice(18)), tokens_remaining_line: line } } : { isError: true }),
   };
 }
 
@@ -238,8 +233,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
     },
   );
   instrumentServer?.(server);
-  // The MCP library rejects invalid arguments itself, before a tool runs.
-  server.createToolError = message => finish(message, remaining());
+  server.createToolError = message => finish(message, remaining()); // Invalid arguments
   const uri = 'maxq://guide';
   server.registerResource(
     'maxq-guide',
@@ -330,13 +324,13 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
           }
           const accepted = acceptedContent(ctx?.mcpReq?.inputResponses, 'confirm_fork', forkConfirmSchema);
           if (resp.kind !== 'elicit' || resp.action !== 'accept' || accepted?.approve !== true) {
-            return finish(JSON.stringify({
+            return finish({
               error: 'fork_cancelled',
               retryable: false,
               hint: 'Do not retry fork unless the user asks again.',
               message: 'Fork was declined or cancelled by the user.',
               next: 'Do not retry fork unless the user asks again.',
-            }), remaining());
+            }, remaining());
           }
         }
         if (reload) {
@@ -346,7 +340,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
           config.key = current.key;
         }
         const raw = await (slot && readsStore ? readsStore.run(slot, () => tool.call(input)) : tool.call(input));
-        const { [UNSEEN]: _, ...result } = compact(name, raw); // The MCP library rejects symbol keys.
+        const { [UNSEEN]: _, ...result } = compact(name, raw);
         const text = JSON.stringify(result);
         if (Buffer.byteLength(text) > 64000) {
           const hint = {
@@ -361,7 +355,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
             { code: 'too_large', [UNSEEN]: { cut: text } },
           );
         }
-        return finish(text, remaining(result, raw[UNSEEN]), result);
+        return finish(result, remaining(result, raw[UNSEEN]), true);
       } catch (error) {
         const problem = failure(error, validFields);
         if (hosted && problem.status === 401) {
@@ -381,7 +375,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
           problem.hint = msg;
           delete problem.next;
         }
-        return finish(JSON.stringify(problem), remaining({}, error[UNSEEN]));
+        return finish(problem, remaining({}, error[UNSEEN]));
       } finally {
         slot?.release();
       }

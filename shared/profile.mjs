@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync, statSync,
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { failure, operations, settings, targetSettings } from './operations.mjs';
-import { LINE } from './remaining.mjs';
 
 let executable;
 export const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -158,11 +157,8 @@ export async function run(name, invoke, callback, entry, extra = {}, discover) {
   try {
     const result = await main(process.argv.slice(2));
     if (result !== undefined) console.log(JSON.stringify(result));
-    // stdout stays pure JSON, so pipes keep working.
-    if (result?.[LINE]) console.error(result[LINE]);
   } catch (error) {
     console.error(JSON.stringify(failure(error, error?.validFields)));
-    if (error?.[LINE]) console.error(error[LINE]);
     process.exitCode = 1;
   }
 }

@@ -21,7 +21,7 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, version }, null, 2) + '\n');
     copyFileSync(join(root, name, 'README.md'), join(dir, 'README.md'));
     copyFileSync(join(root, 'LICENSE'), join(dir, 'LICENSE'));
-    for (const path of ['shared/discovery.mjs', 'skills/maxq/references/operations.md', 'shared/profile.mjs', 'shared/operations.mjs', 'shared/remaining.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
+    for (const path of ['shared/discovery.mjs', 'skills/maxq/references/operations.md', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       copyFileSync(join(root, path), join(dir, path));
     }
