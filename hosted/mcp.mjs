@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { listTools } from '../shared/ask.mjs';
 import { UNSEEN, operations, namespaceId, request } from '../shared/operations.mjs';
 import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 
@@ -130,11 +133,48 @@ function accountTools(config) {
   return tools;
 }
 
+// What the server offers for the one namespace of a connection: { ask, namespace }, or {} to stay with the older tools.
+// An account with several namespaces has no single list of columns and values, so it stays with them too.
+async function findTools(config) {
+  let { namespace } = config;
+  if (!namespace) {
+    const slot = { limit: hostedLimits.responseBytes, take: () => true };
+    const { namespaces } = await request({ ...config, reads: () => slot }, 'control/namespaces');
+    if (namespaces.length !== 1) return {};
+    ({ namespace } = namespaces[0]);
+  }
+  const ask = await listTools({ ...config, namespace });
+  return ask ? { ask, namespace } : {};
+}
+
+// Every request builds its own MCP server, so the list is kept for a while. It describes stored data, so the entry
+// belongs to the API key and never to the name of the namespace alone.
+function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2000 } = {}) {
+  const cache = new Map();
+  return async config => {
+    const id = createHash('sha256').update(JSON.stringify([config.url, config.key, config.namespace])).digest('base64');
+    let entry = cache.get(id);
+    if (!entry || entry.until < Date.now()) {
+      const fresh = { found: entry?.found ?? {}, until: Date.now() + keepMs };
+      fresh.loading = findTools(config).then(found => { fresh.found = found; },
+        () => { fresh.until = Date.now() + retryMs; }); // Keeps what was there before.
+      entry = fresh;
+      cache.delete(id);
+      cache.set(id, entry);
+      if (cache.size > entries) cache.delete(cache.keys().next().value);
+    }
+    await Promise.race([entry.loading, sleep(waitMs, undefined, { ref: false })]);
+    return entry.found;
+  };
+}
+
 export async function createHostedMcpHandler(resolveConfig, { instrumentServer } = {}) {
   const skills = await loadBundledSkills();
   const gate = toolGate(hostedLimits);
+  const offered = toolCache();
   return createMcpHandler(async ctx => {
     const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
+    const { ask, namespace } = await offered(config);
     // Count per user connection. Several users may share one OAuth client registration.
     const admit = () => gate(ctx.authInfo?.extra?.grant);
     return createMcpServer(config, undefined, {
@@ -142,6 +182,8 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer }
       skills,
       admit,
       readsStore: hostedReads,
+      ask,
+      askConfig: { ...config, namespace },
       customTools: config.mode === 'account' ? accountTools(config) : undefined,
       instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,
     });

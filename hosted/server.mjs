@@ -162,6 +162,11 @@ export function createHosted(options) {
         context: false,
         captureModel: false,
         enableConversationId: false,
+        // The description of a tool can hold values from the customer's runs.
+        beforeSend: event => {
+          delete event.properties?.$mcp_tool_description;
+          return event;
+        },
       })
     : undefined;
   const handlerPromise = createHostedMcpHandler(ctx => ctx.authInfo.extra.config, { instrumentServer });
