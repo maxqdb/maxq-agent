@@ -1,0 +1,148 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { operations, namespaceId, request } from '../shared/operations.mjs';
+import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
+
+// One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
+// 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
+// bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
+const hostedLimits = { calls: 32, callsPerGrant: 8, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20 };
+const hostedReads = new AsyncLocalStorage();
+
+function toolGate(limits) {
+  let calls = 0, held = 0;
+  const perGrant = new Map();
+  return grant => {
+    const mine = perGrant.get(grant) ?? 0;
+    if (calls >= limits.calls || mine >= limits.callsPerGrant) return;
+    calls++;
+    perGrant.set(grant, mine + 1);
+    let reserved = 0;
+    return {
+      limit: limits.responseBytes,
+      take(bytes) {
+        if (held + bytes > limits.heldBytes) return false;
+        held += bytes;
+        reserved += bytes;
+        return true;
+      },
+      release() {
+        calls--;
+        held -= reserved;
+        reserved = 0;
+        const left = perGrant.get(grant) - 1;
+        if (left) perGrant.set(grant, left);
+        else perGrant.delete(grant);
+      },
+    };
+  };
+}
+
+// Resolve each call independently. Concurrent projects must never change each other's target.
+function accountTools(config) {
+  const readNs = namespace => operations({ ...config, mode: 'read', namespace });
+  const tools = readNs(undefined);
+  for (const [name, tool] of Object.entries(tools)) {
+    const discovery = name === 'stats';
+    tool.schema = tool.schema.extend({
+      namespace: namespaceId.optional().describe('Exact RL project namespace (from user, MAXQ_NAMESPACE, or stats).'),
+      ...(discovery ? { offset: z.number().int().min(0).max(4294967294).optional().describe('Next namespace page offset returned by stats.') } : {}),
+    });
+    if (discovery) {
+      tool.description = 'Read storage and dedup stats for a namespace, or omit namespace to list accessible project namespaces. ' +
+        'Use with no arguments when discovering namespaces, or with namespace set for namespace scale/dedup stats. ' +
+        'Do not use as a warm-up when namespace is already known, or for cumulative account counters (use usage).';
+    }
+    tool.call = async ({ namespace, ...args }) => {
+      const offset = discovery ? args.offset ?? 0 : 0;
+      if (discovery) delete args.offset;
+      if (!namespace) {
+        const { namespaces } = await request(config, 'control/namespaces');
+        if (namespaces.length !== 1) {
+          const names = namespaces.slice(offset, offset + 100).map(n => n.namespace);
+          if (!discovery) {
+            if (namespaces.length === 0) {
+              throw Object.assign(new Error('This MaxQ account has no project namespaces yet.'), {
+                code: 'no_namespaces',
+                next: 'Offer to set up trajectory recording in the user\'s project and wait for confirmation.',
+              });
+            }
+            throw Object.assign(new Error('Multiple project namespaces exist; specify namespace on this call.'), {
+              code: 'namespace_required',
+              namespace_count: namespaces.length,
+              namespaces: namespaces.slice(0, 50).map(n => n.namespace),
+              next: 'Ask the user which of these namespaces to inspect, or pass the intended namespace directly.',
+            });
+          }
+          return {
+            namespace_count: namespaces.length,
+            namespaces: names,
+            next_offset: offset + 100 < namespaces.length ? offset + 100 : null,
+          };
+        }
+        namespace = namespaces[0].namespace;
+      }
+      const verifyNamespace = async () => {
+        const { namespaces } = await request(config, 'control/namespaces');
+        const names = namespaces.map(n => n.namespace);
+        if (!names.includes(namespace)) {
+          throw Object.assign(new Error(`Namespace "${namespace}" does not exist.`), {
+            code: 'namespace_not_found',
+            status: 404,
+            available_namespaces: names.slice(0, 50),
+            next: names.length
+              ? 'Retry with the matching name from available_namespaces, or ask the user if ambiguous.'
+              : 'This account has no project namespaces yet. Offer recording setup and wait for confirmation.',
+          });
+        }
+      };
+      try {
+        const result = await readNs(namespace)[name].call(args);
+        const isEmpty = (name === 'search' && result.hits?.length === 0) ||
+          (name === 'query' && result.count === 0) ||
+          (name === 'stats' && result.run_count === 0);
+        if (isEmpty) await verifyNamespace();
+        return discovery ? { ...result, namespace } : result;
+      } catch (error) {
+        if (error.code === 'namespace_not_found') throw error;
+        if (error.status === 404) {
+          try { await verifyNamespace(); } catch (inner) {
+            if (inner.code === 'namespace_not_found') throw inner;
+          }
+        }
+        throw error;
+      }
+    };
+  }
+  tools.usage = {
+    title: 'Usage',
+    description: 'Read cumulative account usage counters, optionally scoped to one project namespace. Use for cumulative totals or comparing dated snapshots. Do not use for live namespace dedup/storage stats or namespace discovery (use stats). Counters do not represent a bill.',
+    schema: z.strictObject({
+      namespace: namespaceId.optional().describe('Optional project namespace; omit for account-wide totals.'),
+    }),
+    async call({ namespace }) {
+      const { counters } = await request(config, 'control/usage', { query: namespace ? { namespace } : {} });
+      return { namespace: namespace ?? null, period: 'cumulative', counters };
+    },
+  };
+  return tools;
+}
+
+export async function createHostedMcpHandler(resolveConfig, { instrumentServer } = {}) {
+  const skills = await loadBundledSkills();
+  const gate = toolGate(hostedLimits);
+  return createMcpHandler(async ctx => {
+    const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
+    // Count per user connection. Several users may share one OAuth client registration.
+    const admit = () => gate(ctx.authInfo?.extra?.grant);
+    return createMcpServer(config, undefined, {
+      hosted: true,
+      skills,
+      admit,
+      readsStore: hostedReads,
+      customTools: config.mode === 'account' ? accountTools(config) : undefined,
+      instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,
+    });
+  });
+}

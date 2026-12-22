@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import express from 'express';
-import { createHostedMcpHandler } from '../mcp/server.mjs';
+import { createHostedMcpHandler } from '../hosted/mcp.mjs';
 import { startServer } from './fixture.mjs';
 import { record, step } from './records.mjs';
 
