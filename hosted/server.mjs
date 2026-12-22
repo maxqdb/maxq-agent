@@ -10,8 +10,11 @@ import {
   getOAuthProtectedResourceMetadataUrl,
   requireBearerAuth,
 } from '@modelcontextprotocol/server';
+import { PostHog, instrument, withMcpSessionHeader } from '@posthog/mcp';
 import { createHostedMcpHandler } from '../mcp/server.mjs';
 import { createProvider, scope } from './grants.mjs';
+
+const DEFAULT_POSTHOG_HOST = 'https://us.i.posthog.com';
 
 const pkceS256 = verifier => createHash('sha256').update(verifier).digest('base64url');
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -143,7 +146,29 @@ export function createHosted(options) {
     expectedResource: resource,
     resourceMetadataUrl,
   });
-  const handlerPromise = createHostedMcpHandler(ctx => ctx.authInfo.extra.config);
+  const posthogToken = options.posthogToken?.trim() || '';
+  const posthog = posthogToken
+    ? new PostHog(posthogToken, { host: options.posthogHost || DEFAULT_POSTHOG_HOST })
+    : null;
+  const instrumentServer = posthog
+    ? (server, ctx) => instrument(server, posthog, {
+        identify: () => {
+          const grant = ctx.authInfo?.extra?.grant;
+          return grant ? { distinctId: `grant:${grant}` } : null;
+        },
+        captureParameters: false,
+        captureResponses: false,
+        captureErrorMessages: false,
+        context: false,
+        captureModel: false,
+        enableConversationId: false,
+      })
+    : undefined;
+  const handlerPromise = createHostedMcpHandler(ctx => ctx.authInfo.extra.config, { instrumentServer });
+  const fetchPromise = handlerPromise.then(handler => {
+    const base = (webReq, ctx) => handler.fetch(webReq, ctx);
+    return posthog ? withMcpSessionHeader(base) : base;
+  });
 
   // The dashboard can complete a grant only over a filesystem-protected socket.
   const bridge = express().disable('x-powered-by');
@@ -318,9 +343,9 @@ export function createHosted(options) {
     try {
       const authInfo = req.auth;
       delete req.auth;
-      const handler = await handlerPromise;
+      const mcpFetch = await fetchPromise;
       const webReq = toWebRequest(req, origin + req.originalUrl, req.body);
-      const mcpRes = await handler.fetch(webReq, { authInfo, parsedBody: req.body });
+      const mcpRes = await mcpFetch(webReq, { authInfo, parsedBody: req.body });
       await sendWebResponse(res, mcpRes);
     } catch (error) {
       next(error);
@@ -329,7 +354,14 @@ export function createHosted(options) {
   app.all('/mcp', (req, res) => res.set('Allow', 'POST').sendStatus(405));
   app.use((req, res) => res.sendStatus(404));
   app.use(errorResponse);
-  return { app, bridge, close: provider.close };
+  const close = async () => {
+    try {
+      await posthog?.shutdown();
+    } finally {
+      provider.close();
+    }
+  };
+  return { app, bridge, close };
 }
 
 if (import.meta.main) {
@@ -343,12 +375,17 @@ if (import.meta.main) {
     redirects: (env.MAXQ_MCP_REDIRECTS || '').split(',').filter(Boolean),
     database: env.MAXQ_MCP_DB,
     encryptionKey: readFileSync(join(env.CREDENTIALS_DIRECTORY, 'grant-key')),
+    posthogToken: env.POSTHOG_PROJECT_TOKEN,
+    posthogHost: env.POSTHOG_HOST,
   });
   try { unlinkSync(socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const bridge = service.bridge.listen(socket, () => chmodSync(socket, 0o660));
   const http = service.app.listen(Number(env.PORT || 3001), '127.0.0.1');
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
-    http.close(() => bridge.close(service.close));
+    http.close(() => bridge.close(async () => {
+      await service.close();
+      process.exit(0);
+    }));
     setTimeout(() => process.exit(1), 15000).unref();
   });
 }

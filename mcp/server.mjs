@@ -284,7 +284,7 @@ export async function loadBundledSkills() {
   return cachedSkills;
 }
 
-export function createMcpServer(config, reload, { hosted = false, skills, admit } = {}) {
+export function createMcpServer(config, reload, { hosted = false, skills, admit, instrumentServer } = {}) {
   const tools = hosted && config.mode === 'account' ? accountTools(config) : operations(config);
   const { version } = JSON.parse(read('../package.json'));
   const server = new McpServer(
@@ -300,6 +300,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit 
       },
     },
   );
+  instrumentServer?.(server);
   const uri = 'maxq://guide';
   server.registerResource(
     'maxq-guide',
@@ -437,14 +438,19 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit 
   return server;
 }
 
-export async function createHostedMcpHandler(resolveConfig) {
+export async function createHostedMcpHandler(resolveConfig, { instrumentServer } = {}) {
   const skills = await loadBundledSkills();
   const gate = toolGate(hostedLimits);
   return createMcpHandler(async ctx => {
     const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
     // Count per user connection. Several users may share one OAuth client registration.
     const admit = () => gate(ctx.authInfo?.extra?.grant);
-    return createMcpServer(config, undefined, { hosted: true, skills, admit });
+    return createMcpServer(config, undefined, {
+      hosted: true,
+      skills,
+      admit,
+      instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,
+    });
   });
 }
 

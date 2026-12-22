@@ -34,7 +34,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
     await Promise.all([once(server, 'listening'), once(bridge, 'listening')]);
     return async () => {
       await Promise.all([server, bridge].map(s => new Promise(resolve => s.close(resolve))));
-      hosted.close();
+      await hosted.close();
     };
   }
   let stop = await start();
