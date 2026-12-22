@@ -294,6 +294,8 @@ test('the CLI builds its commands from the list', async t => {
     const { stdout, stderr, status } = await maxq(api, ...words);
     assert.deepEqual([stdout, status, JSON.parse(stderr).error], ['', 1, 'usage'], words.join(' '));
   }
+  // The other command reports the same mistakes, not an unknown operation.
+  assert.equal(JSON.parse((await run(api, 'cli/cli.mjs', 'env', 'paint', '--layers')).stderr).error, 'usage');
   const usage = 'Usage: maxq paint <colour> [--layers <integer>] [--save-to <string>]\n\nValues of sample (1,234 rows).\n- a list\n\n' +
     '  <colour>  The colour.\n  --layers  How many.\n  --save-to  Some text.\n';
   assert.equal((await maxq(api, 'paint', '--help')).stdout, usage);

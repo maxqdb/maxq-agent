@@ -55,7 +55,7 @@ const print = (stream, text) => stream.write((stream.isTTY ? sanitizeText(text) 
 // Runs one command. Returns the names of the tools if it is none of them, or null if this server has no such tools.
 export async function ask(config, command, words, invoke) {
   try {
-    const list = await listTools(config, true);
+    const list = await listTools(config, true).catch(error => { throw Object.assign(error, { unlisted: true }); });
     if (!list) return null;
     if (isHelp(command) && !words.length) {
       print(process.stdout, [list.instructions, ...list.tools.map(tool => help(tool, invoke))].join('\n\n'));

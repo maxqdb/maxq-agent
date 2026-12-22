@@ -35,7 +35,10 @@ async function unknown(config, tools, command, words) {
       const more = await ask(config, command, words, 'maxq-agent <profile>');
       if (more === undefined) return;
       names = [...names, ...more ?? []];
-    } catch (error) { reason = ' The server could not be asked for more: ' + error.message; }
+    } catch (error) {
+      if (!error.unlisted) throw error;
+      reason = ' The server could not be asked for more: ' + error.message;
+    }
   }
   throw Object.assign(new Error('Available operations: schema, ' + names.join(', ') + '.' + reason), { code: 'unknown_operation' });
 }

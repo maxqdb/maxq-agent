@@ -163,7 +163,8 @@ function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2
       cache.set(id, entry);
       if (cache.size > entries) cache.delete(cache.keys().next().value);
     }
-    await Promise.race([entry.loading, sleep(waitMs, undefined, { ref: false })]);
+    // What was found before serves until the new answer is there.
+    if (!entry.found.ask) await Promise.race([entry.loading, sleep(waitMs, undefined, { ref: false })]);
     return entry.found;
   };
 }
