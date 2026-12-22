@@ -124,6 +124,7 @@ test('CLI and MCP return the same scoped stats over HTTP', async t => {
   const requests = [];
   const stats = { namespace: 'lab/sample', run_count: 7 };
   const server = createServer((req, res) => {
+    if (req.url.startsWith('/v1/s3/ask')) return res.writeHead(404).end();
     requests.push([req.method, req.url, req.headers.authorization === 'Bearer ' + key]);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(stats));

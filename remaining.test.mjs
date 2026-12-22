@@ -22,6 +22,7 @@ const near = (got, want, slack = 0.05) => assert.ok(Math.abs(got - want) <= want
 async function setup(t, api, mode = 'read') {
   let requests = 0;
   const server = createServer(async (req, res) => {
+    if (req.url.startsWith('/v1/s3/ask')) return res.writeHead(404).end();
     requests++;
     let text = '';
     for await (const chunk of req) text += chunk;

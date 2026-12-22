@@ -65,7 +65,7 @@ const hints = {
   429: 'Wait before retrying.',
 };
 
-function fail(message, fields) {
+export function fail(message, fields) {
   return Object.assign(new Error(message), fields);
 }
 
@@ -80,7 +80,7 @@ function serverError(text) {
 }
 
 // Hosted MCP passes a slot that caps each response and all responses in flight. Local clients read them whole.
-async function readBody(response, slot) {
+export async function readBody(response, slot) {
   if (!slot) return response.text().catch(() => '');
   const tooLarge = bytes => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
     [UNSEEN]: { bytes, more: true }, code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
@@ -109,19 +109,20 @@ async function readBody(response, slot) {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-export async function request(config, path, { query, body, uncertain } = {}) {
-  const slot = config.reads?.();
-  if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
+// Sends one request and returns the response, whatever its status.
+export async function send(config, path, { query, body, uncertain, accept, signal, seconds = 90 } = {}) {
+  if (config.reads && !config.reads()) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
-  const response = await fetch(config.url + '/v1/' + path + search, {
+  const signals = [signal, seconds && AbortSignal.timeout(seconds * 1000)].filter(Boolean);
+  return fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
-    headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(90000),
+    headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json', ...(accept ? { accept } : {}) },
+    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any(signals),
   }).catch(error => {
     const timedOut = error.name === 'TimeoutError';
     throw fail(
       uncertain || (timedOut
-        ? 'MaxQ request timed out after 90s. If this namespace was cold, the server may still be opening the index; retry once or narrow the query.'
+        ? `MaxQ request timed out after ${seconds}s. If this namespace was cold, the server may still be opening the index; retry once or narrow the query.`
         : 'Could not reach MaxQ. Check the API origin and network access from this machine.'),
       {
         retryable: !uncertain,
@@ -130,24 +131,30 @@ export async function request(config, path, { query, body, uncertain } = {}) {
       },
     );
   });
-  const text = await readBody(response, slot);
-  if (!response.ok) {
-    const status = response.status;
-    const { code, detail } = serverError(text);
-    // An unserved route answers 404 with no body.
-    if (status === 404 && !code) throw fail('This MaxQ server does not serve this operation. ' +
-      'Check that the API origin points to maxq-server and update the MaxQ tools.', { code: 'unsupported', status });
-    if (uncertain && (status === 408 || status >= 500)) throw fail(uncertain, { code: code || 'http_' + status, status });
-    throw fail(hints[status] || 'Check the MaxQ server and request.', { code: code || 'http_' + status, status, detail,
-      retryable: !uncertain && [408, 429, 500, 502, 503, 504].includes(status) });
-  }
-  // Preserve run IDs and nanosecond timestamps beyond the JS safe integer range.
+}
+
+// The error for a response that is not ok.
+export function refused(status, text, uncertain) {
+  const { code, detail } = serverError(text);
+  // An unserved route answers 404 with no body.
+  if (status === 404 && !code) return fail('This MaxQ server does not serve this operation. ' +
+    'Check that the API origin points to maxq-server and update the MaxQ tools.', { code: 'unsupported', status });
+  if (uncertain && (status === 408 || status >= 500)) return fail(uncertain, { code: code || 'http_' + status, status });
+  return fail(hints[status] || 'Check the MaxQ server and request.', { code: code || 'http_' + status, status, detail,
+    retryable: !uncertain && [408, 429, 500, 502, 503, 504].includes(status) });
+}
+
+// Run IDs and nanosecond timestamps stay exact beyond the JS safe integer range.
+export async function request(config, path, options = {}) {
+  const response = await send(config, path, options);
+  const text = await readBody(response, config.reads?.());
+  if (!response.ok) throw refused(response.status, text, options.uncertain);
   try {
     return JSON.parse(text, (name, value, context) =>
       typeof value === 'number' && (name.endsWith('run_id') || name.endsWith('_ns') ||
         (Number.isInteger(value) && !Number.isSafeInteger(value))) ? context.source : value);
   } catch {
-    throw fail(uncertain || 'Invalid API response. Check that the origin points to maxq-server.',
+    throw fail(options.uncertain || 'Invalid API response. Check that the origin points to maxq-server.',
       { code: 'invalid_response' });
   }
 }

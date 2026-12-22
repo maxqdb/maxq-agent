@@ -17,6 +17,7 @@ const server = createServer((req, res) => {
   assert.equal(req.headers.authorization, 'Bearer example');
   req.resume();
   const route = req.url.split('?')[0].split('/').pop();
+  if (route === 'ask') return res.writeHead(404).end();
   const data = {
     stats: { namespace: 'training', run_count: 1 },
     search: { hits: [run] },
