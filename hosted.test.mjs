@@ -455,37 +455,29 @@ test('AX upgrades: top_errors ranking, bounded groups, diverge, cohort/predicate
           divergence: null, missing_text_steps: 0, scores: [], run_ids: [],
         }));
       }
-      // top_errors primary (Failed) vs baseline (Succeeded)
-      if (q.context && q.filter?.field?.[2] === 'Failed') {
-        const context = Array.from({ length: 10 }, (_, i) => ({
-          id: String(100 + i),
-          reward: 0,
-          excerpts: [{
-            step: 9,
-            text: i < 7
-              ? `2026-12-21T12:00:0${i}Z ERROR: Could not resolve host: registry.npmjs.org (req 550e8400-e29b-41d4-a716-44665544000${i})\nwarning: retrying`
-              : `AssertionError: expected 200 got 500 at /tmp/run-${i}/test.py:42:1`,
-            truncated: false,
-          }],
-        }));
+      // Native server-side top_errors response
+      if (q.top_errors) {
         return res.end(JSON.stringify({
-          count: 70, other_count: null, groups: [], context, divergence: null,
-          missing_text_steps: 0, scores: [], run_ids: context.map(c => c.id),
-        }));
-      }
-      if (q.context && q.filter?.field?.[2] === 'Succeeded') {
-        const context = Array.from({ length: 10 }, (_, i) => ({
-          id: String(200 + i),
-          reward: 1,
-          excerpts: [{
-            step: 5,
-            text: 'warning: retrying\nAll tests passed successfully',
-            truncated: false,
-          }],
-        }));
-        return res.end(JSON.stringify({
-          count: 100, other_count: null, groups: [], context, divergence: null,
-          missing_text_steps: 0, scores: [], run_ids: context.map(c => c.id),
+          count: 520, other_count: 480, groups: [], context: [], divergence: null,
+          missing_text_steps: 0, scores: [], run_ids: ['100', '101', '102'].slice(0, q.limit ?? 10),
+          top_errors: {
+            step_scope: 'ToolResult',
+            min_runs: q.error_min_runs ?? 3,
+            runs_scanned_filter: 520,
+            total_filter_runs: 520,
+            runs_scanned_compare: 480,
+            total_compare_runs: 480,
+            errors: [{
+              signature: '\x1b[31mERROR: Could not resolve host: registry.npmjs.org\x1b[0m',
+              filter_runs: 310,
+              compare_runs: 2,
+              filter_rate: 0.5962,
+              compare_rate: 0.0042,
+              delta: 0.592,
+              lift: 141.95,
+              sample_run_ids: ['100', '101', '102'],
+            }],
+          },
         }));
       }
       // Unknown bare field -> zero matches
@@ -529,7 +521,7 @@ test('AX upgrades: top_errors ranking, bounded groups, diverge, cohort/predicate
   const session = await h.connect('192.0.2.101');
   const client = await h.mcp('192.0.2.101', session.access_token);
 
-  // 1. top_errors ranks differential error lines in one call + normalizes object field form & lowercase status
+  // 1. Native server-side top_errors passes through scan counts, sanitizes ANSI, and normalizes filter/status
   const errRes = await client.callTool({
     name: 'query',
     arguments: {
@@ -540,11 +532,17 @@ test('AX upgrades: top_errors ranking, bounded groups, diverge, cohort/predicate
     },
   });
   assert.equal(errRes.isError, undefined);
-  assert.equal(errRes.structuredContent.top_errors[0].filter_runs, 7);
-  assert.equal(errRes.structuredContent.top_errors[0].compare_runs, 0);
-  assert.equal(errRes.structuredContent.top_errors[0].lift, 0.7);
-  assert.match(errRes.structuredContent.top_errors[0].signature, /Could not resolve host: registry\.npmjs\.org/);
+  assert.equal(errRes.structuredContent.step_scope, 'ToolResult');
+  assert.equal(errRes.structuredContent.min_runs, 3);
+  assert.equal(errRes.structuredContent.runs_scanned_filter, 520);
+  assert.equal(errRes.structuredContent.total_filter_runs, 520);
+  assert.equal(errRes.structuredContent.runs_scanned_compare, 480);
+  assert.equal(errRes.structuredContent.total_compare_runs, 480);
+  assert.equal(errRes.structuredContent.top_errors[0].filter_runs, 310);
+  assert.equal(errRes.structuredContent.top_errors[0].compare_runs, 2);
+  assert.equal(errRes.structuredContent.top_errors[0].signature, 'ERROR: Could not resolve host: registry.npmjs.org');
   assert.equal(errRes.structuredContent.run_ids.length, 3);
+  assert.equal(capturedQueries[0].top_errors, true);
   assert.deepEqual(capturedQueries[0].filter, { field: ['status', 'eq', 'Failed'] });
 
   // 2. High-cardinality grouping (2,000 groups) stays well under 64 KB, strips empty other, sorts top-K
@@ -607,23 +605,31 @@ test('AX dogfood regressions: hosted resource read, ToolResult pairing, high-fai
           ],
         }));
       }
-      if (q.context && q.filter?.field?.[2] === 'Failed') {
+      // Simulate older server rejecting unknown top_errors / after_id fields
+      if (q.top_errors) {
+        res.statusCode = 400;
+        return res.end(JSON.stringify({ code: 'invalid_input', message: 'unknown field `top_errors`' }));
+      }
+      if (q.after_id) {
+        res.statusCode = 400;
+        return res.end(JSON.stringify({ code: 'invalid_input', message: 'unknown field `after_id`' }));
+      }
+      if (q.filter?.field?.[2] === 'Failed') {
         return res.end(JSON.stringify({
-          count: 4, other_count: null, groups: [], divergence: null, missing_text_steps: 0,
-          scores: Array.from({ length: 4 }, (_, i) => 1 - i * 0.1),
-          run_ids: ['1', '2', '3', '4'],
-          context: [
-            { id: '1', reward: 0, excerpts: [{ step: 3, text: '14:23:05 \x1b[31mERROR: /testbed/run_1/install.py failed: ECONNREFUSED 127.0.0.1:8421\x1b[0m', truncated: false }] },
-            { id: '2', reward: 0, excerpts: [{ step: 3, text: '14:23:09 \u202EERROR: /testbed/run_2/install.py failed: ECONNREFUSED 127.0.0.1:9100', truncated: false }] },
-            { id: '3', reward: 0, excerpts: [{ step: 3, text: '{"prefix":"' + 'a'.repeat(150) + '","error":"PermissionDenied"}', truncated: false }] },
-            { id: '4', reward: 0, excerpts: [{ step: 3, text: '{"prefix":"' + 'a'.repeat(150) + '","error":"DiskFull"}', truncated: false }] },
-          ],
+          count: 4, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0,
+          scores: [1, 0.9, 0.8, 0.7], run_ids: ['601', '602', '603', '604'],
         }));
       }
-      if (q.context && q.filter?.not) {
+      if (q.filter?.not) {
         return res.end(JSON.stringify({
-          count: 4, other_count: null, groups: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: ['5'],
-          context: [{ id: '5', reward: 1, excerpts: [{ step: 1, text: '0 failed, 14 passed in 404ms', truncated: false }] }],
+          count: 1, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0,
+          scores: [], run_ids: ['605'],
+        }));
+      }
+      if (q.filter?.field?.[0] === 'id' && q.filter?.field?.[1] === 'gt') {
+        return res.end(JSON.stringify({
+          count: 420, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0,
+          scores: [], run_ids: ['10', '20'],
         }));
       }
       return res.end(JSON.stringify({
@@ -659,6 +665,22 @@ test('AX dogfood regressions: hosted resource read, ToolResult pairing, high-fai
       return res.end(JSON.stringify({
         run: { run_id: '260', model_id: 'm', status: 'Failed', step_count: 260, total_tokens: 1000, tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: 'ab' } },
         atif: null, steps,
+      }));
+    }
+    if (id === '601' || id === '602' || id === '603' || id === '604' || id === '605') {
+      const text = id === '605'
+        ? '0 failed, 14 passed in 404ms'
+        : (id === '604'
+          ? 'FATAL: one-off rare failure'
+          : `14:23:0${id.at(-1)} \x1b[31mERROR: /testbed/run_${id}/install.py failed: ECONNREFUSED 127.0.0.1:8421\x1b[0m`);
+      return res.end(JSON.stringify({
+        run: { run_id: id, model_id: 'm', status: id === '605' ? 'Succeeded' : 'Failed', step_count: 3, total_tokens: 30, tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: 'ab' } },
+        atif: null,
+        steps: [
+          { role: 'User', tokens: [...Buffer.from('build project')], timestamp_ns: 1, latency_us: 1, reward: null, tool_calls: [], attributes: {}, loss_mask: null, logprobs: null },
+          { role: 'ToolResult', tokens: [...Buffer.from(text)], timestamp_ns: 2, latency_us: 1, reward: null, tool_calls: [], attributes: {}, loss_mask: null, logprobs: null },
+          { role: 'Assistant', tokens: [...Buffer.from('Closing summary without structured exit_code')], timestamp_ns: 3, latency_us: 1, reward: id === '605' ? 1 : 0, tool_calls: [], attributes: {}, loss_mask: null, logprobs: null },
+        ],
       }));
     }
     // BPE ATIF run (non-utf8 tokenizer) with text in data.atif
@@ -713,18 +735,40 @@ test('AX dogfood regressions: hosted resource read, ToolResult pairing, high-fai
   assert.deepEqual(rwd.structuredContent.groups.map(g => g.key), ['neg', 'pos', 'null_a', 'null_b']);
   assert.equal('divergence' in rwd.structuredContent, false);
 
-  // 6. top_errors merges bidi/ANSI + /testbed/ + :port + HH:MM:SS, keeps distinct long-line tails, slices scores + context
+  // 6. Older-server fallback for top_errors scans ToolResult steps across whole run, enforces min_runs=3, and reports scan counts + note;
+  //    older-server after_id fallback labels remaining_count + note.
   const te = await client.callTool({
     name: 'query',
-    arguments: { filter: { field: ['status', 'eq', 'failed'] }, top_errors: true, limit: 2, context: 20 },
+    arguments: { filter: { field: ['status', 'eq', 'failed'] }, top_errors: true, limit: 2 },
   });
   assert.equal(te.isError, undefined);
+  assert.equal(te.structuredContent.step_scope, 'ToolResult');
+  assert.equal(te.structuredContent.min_runs, 3);
+  assert.equal(te.structuredContent.runs_scanned_filter, 4);
+  assert.equal(te.structuredContent.total_filter_runs, 4);
   assert.equal(te.structuredContent.scores.length, 2);
-  assert.equal(te.structuredContent.context.length, 2);
-  assert.ok(te.structuredContent.context[0].excerpts[0].text.length <= 20);
-  assert.equal(te.structuredContent.top_errors[0].filter_runs, 2);
-  assert.ok(te.structuredContent.top_errors.some(e => e.signature.includes('PermissionDenied')));
-  assert.ok(te.structuredContent.top_errors.some(e => e.signature.includes('DiskFull')));
+  assert.equal(te.structuredContent.top_errors.length, 1);
+  assert.equal(te.structuredContent.top_errors[0].filter_runs, 3);
+  assert.match(te.structuredContent.top_errors[0].signature, /ECONNREFUSED/);
+  assert.match(te.structuredContent.note, /Older server fallback/);
+
+  const fbPage = await client.callTool({ name: 'query', arguments: { after_id: '5', limit: 2 } });
+  assert.equal(fbPage.structuredContent.remaining_count, 420);
+  assert.match(fbPage.structuredContent.note, /remaining runs/);
+
+  // 6b. replay(failed_only=true) on raw logs without exit_code surfaces derived_error ToolResult steps + hint
+  const rawFail = await client.callTool({ name: 'replay', arguments: { run: '601', failed_only: true } });
+  assert.equal(rawFail.structuredContent.structured_failures, 0);
+  assert.equal(rawFail.structuredContent.derived_errors, 1);
+  assert.deepEqual(rawFail.structuredContent.steps.map(s => s.step_idx), [1, 2]);
+  assert.equal(rawFail.structuredContent.steps[0].derived_error, true);
+  assert.match(rawFail.structuredContent.steps[0].preview, /ECONNREFUSED/);
+  assert.match(rawFail.structuredContent.hint, /derived_error=true/);
+  const rawClean = await client.callTool({ name: 'replay', arguments: { run: '605', failed_only: true } });
+  assert.equal(rawClean.structuredContent.structured_failures, 0);
+  assert.equal(rawClean.structuredContent.derived_errors, 0);
+  assert.deepEqual(rawClean.structuredContent.steps.map(s => s.step_idx), [2]);
+  assert.match(rawClean.structuredContent.hint, /Omit failed_only/);
 
   // 7. Prototype-safe STATUS_CANON + smart step-field-at-run-level hint + step.* in filter hint
   await client.callTool({ name: 'query', arguments: { filter: { field: ['status', 'eq', 'constructor'] }, limit: 0 } });
