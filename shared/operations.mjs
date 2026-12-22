@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import { UNSEEN } from './remaining.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
 const runId = z.string().regex(/^(?:[0-9]{1,39}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$/,
@@ -67,12 +68,13 @@ function serverError(text) {
 // shared by every tool call in the process. Local clients read responses whole.
 async function readBody(response, slot) {
   if (!slot) return response.text().catch(() => '');
-  const tooLarge = () => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
-    code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
+  const tooLarge = bytes => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
+    [UNSEEN]: { bytes, more: true }, code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
   });
-  if (Number(response.headers.get('content-length')) > slot.limit) {
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > slot.limit) {
     await response.body?.cancel().catch(() => {});
-    throw tooLarge();
+    throw tooLarge(declared);
   }
   const chunks = [];
   let size = 0;
@@ -80,7 +82,7 @@ async function readBody(response, slot) {
     // Leaving the loop early cancels the stream, so the rest is never buffered.
     for await (const chunk of response.body ?? []) {
       size += chunk.byteLength;
-      if (size > slot.limit) throw tooLarge();
+      if (size > slot.limit) throw tooLarge(size);
       if (!slot.take(chunk.byteLength)) throw fail('MaxQ is reading too much data for other calls right now.', {
         code: 'busy', retryable: true, next: 'Retry in a few seconds.',
       });
@@ -93,14 +95,14 @@ async function readBody(response, slot) {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-export async function request(config, path, { query, body, uncertain } = {}) {
+export async function request(config, path, { query, body, uncertain, timeout = 90000 } = {}) {
   const slot = config.reads?.();
   if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
   const response = await fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(90000),
+    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(timeout),
   }).catch(error => {
     const timedOut = error.name === 'TimeoutError';
     throw fail(
@@ -141,6 +143,18 @@ const hex = bytes => Array.isArray(bytes) ? Buffer.from(bytes).toString('hex') :
 function tidyRun(meta) {
   if (!meta?.tokenizer) return meta;
   return { ...meta, tokenizer: { ...meta.tokenizer, tokenizer_hash: hex(meta.tokenizer.tokenizer_hash) } };
+}
+
+// The same conditions as POST s3/record/search, written as query predicates.
+function searchTerms(args, since, until) {
+  const field = (name, op, value) => value === undefined ? [] : [{ field: [name, op, value] }];
+  return [
+    ...field('status', 'eq', args.status), ...field('model', 'eq', args.model_id), ...field('dataset', 'eq', args.dataset),
+    ...field('parent', 'eq', args.parent_run_id), ...field('reward', 'ge', args.min_reward), ...field('reward', 'le', args.max_reward),
+    ...Object.entries(args.tags ?? {}).flatMap(([key, value]) => field('tag.' + key, 'eq', value)),
+    ...field('created_at_ns', 'ge', since && JSON.rawJSON(since)), ...field('created_at_ns', 'lt', until && JSON.rawJSON(until)),
+    ...(args.tool_name ? [{ step: { all: field('call', 'eq', args.tool_name) } }] : []),
+  ];
 }
 
 // Time-ordered UUIDv7, the same child ID format as the Python SDK.
@@ -196,11 +210,13 @@ function stepView(step, idx, offset, tokenizer, tokens) {
     const text = Buffer.from(step.tokens).toString('utf8');
     view.text = text.slice(0, 8000);
     view.text_truncated = text.length > 8000;
+    view[UNSEEN] = text.slice(8000);
   } else {
     const attrText = extractChatAttrText(attributes);
     if (attrText) {
       view.text = attrText.slice(0, 8000);
       view.text_truncated = attrText.length > 8000;
+      view[UNSEEN] = attrText.slice(8000);
     }
   }
   // Avoid duplicating message JSON in attributes when decoded view.text already carries it.
@@ -562,6 +578,11 @@ const QUERY = 'Count, group, compare, diagnose failures, find cohorts, check div
 export function operations(config) {
   const api = (path, options) => request(config, path, options);
   const prefix = config.namespace;
+  // Count matches to size what a page left out. The page is already complete, so a slow or failed count is
+  // reported as unknown rather than delaying or failing it.
+  const countRuns = (history, terms) => api('s3/query', {
+    body: { prefix, history, query: { ...(terms.length ? { filter: { all: terms } } : {}), limit: 0 } }, timeout: 2000,
+  }).then(data => data.count, () => undefined);
   const tool = (title, description, fields, call, write = false) => ({
     title, description, schema: z.strictObject(fields), call, write,
   });
@@ -584,7 +605,13 @@ export function operations(config) {
       },
       async args => {
         const data = await api('enterprise/audit', { query: args });
-        return { ...data, records: data.records?.map(r => ({ ...r, event_hash: hex(r.event_hash), prev_hash: hex(r.prev_hash) })) };
+        // No count exists. After a full page, ask for one extra record to learn whether more match. The page itself is
+        // not cut from that reply, because servers differ on which end the extra record is added to.
+        const available = data.records?.length === args.limit
+          ? await api('enterprise/audit', { query: { ...args, limit: args.limit + 1 }, timeout: 2000 }).then(d => d.records.length, () => undefined)
+          : 0;
+        const unseen = { rows: { records: available ?? 0 }, more: available === undefined || available > args.limit };
+        return { ...data, [UNSEEN]: unseen, records: data.records?.map(r => ({ ...r, event_hash: hex(r.event_hash), prev_hash: hex(r.prev_hash) })) };
       },
     ),
   };
@@ -627,7 +654,11 @@ export function operations(config) {
         if (until_ns) body.until_ns = JSON.rawJSON(until_ns);
         const data = await api('s3/record/search', { body });
         const hits = data.hits.slice(0, args.limit).map(tidyRun);
-        return { hits, next_offset: data.hits.length > args.limit ? args.offset + hits.length : null };
+        const full = data.hits.length > args.limit;
+        const total = full ? await countRuns(false, searchTerms(args, since_ns, until_ns)) : 0;
+        const known = !full || total - args.offset >= data.hits.length;
+        return { hits, next_offset: full ? args.offset + hits.length : null,
+          [UNSEEN]: { rows: { hits: known ? total - args.offset : data.hits.length }, more: !known } };
       },
     ),
     query: tool(
@@ -754,6 +785,22 @@ export function operations(config) {
             }
           }
           if (hintsList.length) out.hint = hintsList.join(' ');
+          // A short page is the last one. With limit 0 the caller asked for no run IDs. A native count ignores after_id,
+          // so count again from the end of the page.
+          const page = out.run_ids?.length ?? 0;
+          let available = page;
+          if (page && page === rest.limit) {
+            const after = { field: ['id', rest.order === '-id' ? 'lt' : 'gt', out.run_ids.at(-1)] };
+            available = after_id === undefined ? out.count : out.remaining_count ??
+              await countRuns(history, [...baseParts, after]).then(n => n === undefined ? n : n + page);
+          }
+          out[UNSEEN] = {
+            rows: { run_ids: available ?? page, scores: available ?? page, context: available ?? page,
+              groups: (out.total_groups ?? 0) - group_offset },
+            // The server keeps the top 20 error lines and marks excerpts it shortened, without saying how much is left.
+            more: available === undefined || out.top_errors?.length >= 20 ||
+              Boolean(out.context?.some(entry => entry?.excerpts?.some(ex => ex.truncated))),
+          };
           return out;
         } catch (error) {
           if (error.status === 400 || error.status === 422) {
@@ -843,6 +890,7 @@ export function operations(config) {
 
           let selectedIndices;
           let stepsTruncated = false;
+          let eligibleSteps = totalSteps;
           if (start_step !== undefined || end_step !== undefined) {
             const lo = Math.min(start_step ?? 0, totalSteps);
             const hi = Math.min(end_step ?? (totalSteps - 1), totalSteps - 1);
@@ -851,9 +899,11 @@ export function operations(config) {
               if (!failed_only || failedIndices.has(i) || pairedResultIndices.has(i) || derivedErrorLines.has(i) || i === totalSteps - 1) range.push(i);
             }
             selectedIndices = range.slice(0, 200);
+            eligibleSteps = range.length;
             stepsTruncated = range.length > 200;
           } else if (failed_only) {
             const eligible = [...new Set([...priorityFail, ...(totalSteps ? [totalSteps - 1] : [])])].sort((a, b) => a - b);
+            eligibleSteps = eligible.length;
             if (eligible.length > 200) {
               const withoutFinal = eligible.filter(i => i !== totalSteps - 1);
               selectedIndices = [...pickHeadTail(withoutFinal, 199), totalSteps - 1].sort((a, b) => a - b);
@@ -924,12 +974,13 @@ export function operations(config) {
             ...(failed_only && failedIndices.size === 0 ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
             steps: entries.map(x => x.entry),
             steps_truncated: stepsTruncated,
+            [UNSEEN]: { rows: { steps: eligibleSteps } },
             ...(replayHint ? { hint: replayHint } : {}),
           };
         }
         if (!views.length) throw fail('This run has no steps. Use search to select another run.', { code: 'invalid_step' });
         if (step >= views.length) throw fail(`Use a zero-based step from 0 to ${views.length - 1}.`, { code: 'invalid_step' });
-        return { run: meta, step: views[step] };
+        return { run: meta, step: views[step], [UNSEEN]: { cut: views[step][UNSEEN] } };
       },
     ),
     model_input: tool(

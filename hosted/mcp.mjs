@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { operations, namespaceId, request } from '../shared/operations.mjs';
+import { UNSEEN } from '../shared/remaining.mjs';
 import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 
 // One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
@@ -79,6 +80,7 @@ function accountTools(config) {
             namespace_count: namespaces.length,
             namespaces: names,
             next_offset: offset + 100 < namespaces.length ? offset + 100 : null,
+            [UNSEEN]: { rows: { namespaces: namespaces.length - offset } },
           };
         }
         namespace = namespaces[0].namespace;

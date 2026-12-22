@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { reference, schemas } from '../shared/discovery.mjs';
 import { scripts, suggestions } from './completion.mjs';
 import { operations } from '../shared/operations.mjs';
+import { LINE, UNSEEN, remaining } from '../shared/remaining.mjs';
 import { profiles, run } from '../shared/profile.mjs';
 
 const guide = () => readFileSync(new URL('../skills/maxq/SKILL.md', import.meta.url), 'utf8');
@@ -26,7 +27,7 @@ function discover(profile, command, args) {
   return null;
 }
 
-await run('maxq-agent', '<profile> <schema|operation> [JSON object]', (config, command, args, help) => {
+await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (config, command, args, help) => {
   const tools = operations(config);
   if (command === 'skill' && !args.length) {
     process.stdout.write(guide() + '\n' + reference([config.mode]));
@@ -49,8 +50,11 @@ await run('maxq-agent', '<profile> <schema|operation> [JSON object]', (config, c
   const tool = tools[command];
   let parsed;
   try { parsed = tool.schema.parse(input); }
-  catch (error) { throw Object.assign(error, { validFields: Object.keys(tool.schema.shape) }); }
-  return tool.call(parsed);
+  catch (error) { throw Object.assign(error, { validFields: Object.keys(tool.schema.shape), [LINE]: remaining().line }); }
+  try {
+    const result = await tool.call(parsed);
+    return { ...result, [LINE]: remaining(result, result[UNSEEN]).line };
+  } catch (error) { throw Object.assign(error, { [LINE]: remaining().line }); }
 }, undefined, {
   skill: 'maxq-agent [profile] skill',
   profiles: 'maxq-agent profiles',

@@ -56,4 +56,6 @@ Restart the client and call `stats`. Clients that support MCP Skills load `skill
 
 Profiles store keys in plaintext in `~/.config/maxq` with owner-only permissions (`0600`) on Unix. Rotate a key with `maxq-mcp lab renew`. See [agent.md](https://app.maxquery.dev/agent.md) for environment-based credentials and audit setup.
 
+Every tool result ends with a text block `tokens remaining: X`, an estimate of how much of that answer was left out: rows after the page, groups or steps not listed, text cut from a long message, or the full size of a refused `too_large` reply. `0` means the answer is complete, and `X+` means at least X because the server does not report the rest. It does not describe the calling agent's own budget. The first text block stays pure JSON, and `structuredContent` carries the number as `tokens_remaining`. Outline previews are summaries, so the text behind them is not counted.
+
 Tool errors include a `hint` and a `retryable` flag. Never retry `fork` automatically. If its outcome is uncertain, check the child ID and reuse the same `child_run_id` for any confirmed retry.

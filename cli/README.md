@@ -34,7 +34,7 @@ maxq-agent lab replay '{"run":"RUN_ID","step":0}'
 
 ## Scripts
 
-Operations write JSON to stdout. Errors write JSON to stderr and exit with status 1.
+Operations write JSON to stdout. Errors write JSON to stderr and exit with status 1. After either, the last line of stderr is `tokens remaining: X`, an estimate of how much of that answer was left out (`0` = complete, `X+` = at least X). Pipes from stdout still receive only JSON.
 
 ```sh
 maxq-agent lab query '{"limit":0,"group":"status"}'
