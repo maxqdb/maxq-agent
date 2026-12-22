@@ -328,11 +328,13 @@ test('every operation works against maxq-server', { skip }, async t => {
   const retry = cli(env, 'env', 'fork', JSON.stringify({ run: failed, step: 1, confirm: true, child_run_id: child }));
   assert.equal(retry.json.run.run_id, child);
   assert.deepEqual((await ok('search', { parent_run_id: failed })).mcp.hits.map(h => h.run_id), [child]);
+  assert.equal((await call('fork', { run: failed, step: 0, confirm: true })).error, false);
+  assert.deepEqual((await find.call(find.schema.parse({ parent_run_id: failed, limit: 1 })))[UNSEEN], { rows: { hits: 2 }, more: false });
   assert.equal((await call('fork', { run: failed, step: 9, confirm: true })).data.error, 'invalid_step');
   assert.equal((await call('fork', { run: session, step: 0, confirm: true })).data.error, 'atif_run');
 
   const audit = { MAXQ_URL: server.url, MAXQ_API_KEY: server.key, MAXQ_MODE: 'audit' };
-  assert.equal(cli(audit, 'env', 'usage').json.run_count, 4);
+  assert.equal(cli(audit, 'env', 'usage').json.run_count, 5);
   const records = cli(audit, 'env', 'audit', '{"limit":2}').json.records;
   assert.equal(records.length, 2);
   assert.match(cli(audit, 'env', 'audit', '{"limit":2}').line, /^tokens remaining: [1-9]\d*\+$/);
