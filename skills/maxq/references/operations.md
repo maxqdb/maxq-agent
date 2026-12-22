@@ -44,10 +44,11 @@ Count, group, compare, diagnose failures, find cohorts, check divergence, or fil
 - `group_order` (string, optional, -runs | runs | -mean_reward | mean_reward | -diff | key) Sort order for groups (default -diff with compare, else -runs).
 - `bins` (array, optional) Numeric bucket edges for numeric grouping.
 - `limit` (integer, optional, default 10, minimum 0, maximum 100) Max run_ids to return (0 with group for counts only).
-- `after_id` (string, optional) Cursor for paging run_ids in ascending id order; pass next_after_id from the previous call.
-- `context` (integer, optional, minimum 1, maximum 4000) Max chars of recent text context per selected run.
+- `after_id` (string, optional) Cursor for paging run_ids in id or -id order without changing count; pass next_after_id from the previous call.
+- `context` (integer, optional, minimum 1, maximum 4000) Max chars of step text per selected run (centered on searched text when filtering by text, else recent text).
 - `diverge` (array, optional) Two run IDs [run_a, run_b]; returns divergence, the zero-based step where they first differ.
-- `top_errors` (boolean, optional, default false) Rank top normalized error lines across up to 100 matching runs vs compare (or non-matching runs) by lift.
+- `top_errors` (boolean, optional, default false) Rank top normalized ToolResult error lines across all matching runs vs compare (or non-matching runs), dropping lines seen in fewer than error_min_runs (default 3) runs.
+- `error_min_runs` (integer, optional, minimum 1, maximum 1000) Minimum matching runs required for a top_errors line (default 3).
 - `history` (boolean, optional, default false) Query imported history instead of editable runs.
 
 ## replay

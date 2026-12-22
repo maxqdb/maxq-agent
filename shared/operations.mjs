@@ -389,105 +389,95 @@ function normalizeExpr(expr, inStep = false, issues = makeFieldIssues()) {
 }
 
 const ERROR_LINE_RE = /(?:error|exception|traceback|(?<!\b0\s)failed|failure|fatal|panic|denied|refused|timeout|timed out|cannot |unable to|not found|no such |could not |exit (?:code|status)\s*[1-9]|errno|econn|enotfound|etimedout|connection reset|broken pipe|no space left|rate limit|throttl|terminated|exceeded|assertion|segfault|out of memory|\boom\b|killed|(?:http|status|code)[\s:/]+(?:400|401|403|404|408|422|429|500|502|503|504)\b)/i;
+const ZERO_ERR_RE = /\b(?:0 (?:failed|errors?)|no errors?|errors?[:=]\s*0|failed[:=]\s*0|exit (?:code|status)\s*0|without error)\b/i;
+
+function isErrorLine(line) {
+  return line.length >= 6 && ERROR_LINE_RE.test(line) && !ZERO_ERR_RE.test(line);
+}
+
+function firstErrorLine(text) {
+  if (typeof text !== 'string') return null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = sanitizeText(raw).replace(/\s+/g, ' ').trim();
+    if (isErrorLine(line)) return line;
+  }
+  return null;
+}
 
 function normalizeErrorLine(raw) {
   let line = sanitizeText(raw).replace(/\s+/g, ' ').trim();
-  if (line.length < 6) return '';
+  if (!isErrorLine(line)) return '';
   line = line
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
-    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<ts>')
-    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<time>')
-    .replace(/\b0x[0-9a-f]{4,}\b/gi, '<hex>')
-    .replace(/\b[0-9a-f]{10,40}\b/gi, '<sha>')
-    .replace(/\/(?:tmp|var|private|home|Users|testbed|workspace|app|root|opt|mnt)\/[^\s:'",)\]]+/g, '<path>')
-    .replace(/:(\d+):(\d+)\b/g, ':<line>:<col>')
-    .replace(/(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+):\d+\b/g, '$1:<port>')
-    .replace(/\bline \d+\b/gi, 'line <n>')
-    .replace(/\b\d+(?:\.\d+)?(?:ms|us|ns|s)\b/g, '<dur>')
-    .replace(/\b\d{5,}\b/g, '<n>');
-  if (line.length > 160) line = line.slice(0, 80) + ' ... ' + line.slice(-75);
-  return line;
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<UUID>')
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<TS>')
+    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<TIME>')
+    .replace(/\b0x[0-9a-f]{4,}\b/gi, '<HEX>')
+    .replace(/\b[0-9a-f]{12,40}\b/gi, '<HASH>')
+    .replace(/\/(?:tmp|var|private|home|Users|testbed|workspace|app|root|opt|mnt)\/[^\s:'",)\]]+/g, '<PATH>')
+    .replace(/:(\d+)(?::\d+)?\b/g, ':<N>')
+    .replace(/\b\d+(?:\.\d+)?(?:ms|us|ns|s)\b/g, '<DUR>')
+    .replace(/\b\d{4,}\b/g, '<N>');
+  return line.length > 160 ? line.slice(0, 110) + ' ... ' + line.slice(-45) : line;
 }
 
-function extractRunSignatures(entry) {
-  const sigs = new Set();
-  const fallback = [];
-  const excerpts = Array.isArray(entry?.excerpts) ? entry.excerpts : [];
-  for (const ex of excerpts) {
-    if (typeof ex?.text !== 'string') continue;
-    for (const raw of ex.text.split(/\r?\n/)) {
-      const cleaned = normalizeErrorLine(raw);
-      if (!cleaned) continue;
-      if (ERROR_LINE_RE.test(cleaned)) sigs.add(cleaned);
-      else if (cleaned.length >= 12) fallback.push(cleaned);
-    }
-  }
-  if (sigs.size > 0) return sigs;
-  // Take the last 3 non-empty lines when no error keyword matched (avoids top-of-log headers).
-  return new Set(fallback.slice(-3));
+function isUnknownQueryField(err) {
+  return (err?.status === 400 || err?.status === 422) && /unknown field `(?:top_errors|error_min_runs|after_id)`/i.test(err.detail || '');
 }
 
-function dedupeById(entries) {
-  if (!Array.isArray(entries)) return [];
-  const seen = new Set();
-  const out = [];
-  for (const entry of entries) {
-    const id = entry?.id != null ? String(entry.id) : null;
-    if (id && seen.has(id)) continue;
-    if (id) seen.add(id);
-    out.push(entry);
-  }
-  return out;
-}
-
-function rankTopErrors(filterCtx, compareCtx, topK = 20) {
-  const fRuns = dedupeById(filterCtx);
-  const cRuns = dedupeById(compareCtx);
-  const fN = fRuns.length;
-  const cN = cRuns.length;
-  const fCounts = new Map();
-  const cCounts = new Map();
-  const samples = new Map();
-  for (const entry of fRuns) {
-    const id = entry?.id != null ? String(entry.id) : null;
-    for (const sig of extractRunSignatures(entry)) {
-      fCounts.set(sig, (fCounts.get(sig) || 0) + 1);
-      if (id) {
+async function fallbackTopErrors(record, filterIds, compareIds, totalFilter, totalCompare, minRuns) {
+  const fIds = filterIds.slice(0, 25);
+  const cIds = compareIds.slice(0, 25);
+  const scan = async ids => {
+    const counts = new Map();
+    const samples = new Map();
+    let sawTool = false;
+    for (const id of ids) {
+      const rec = await record(id).catch(() => null);
+      if (!rec?.steps) continue;
+      const toolSteps = rec.steps.filter(s => s.role === 'ToolResult');
+      const steps = toolSteps.length ? (sawTool = true, toolSteps) : rec.steps;
+      const seen = new Set();
+      for (const s of steps) {
+        const txt = rec.run?.tokenizer?.name === 'utf8-bytes' && s.tokens?.every(t => t < 256)
+          ? Buffer.from(s.tokens).toString('utf8')
+          : extractChatAttrText(s.attributes);
+        if (!txt) continue;
+        for (const raw of txt.split(/\r?\n/)) {
+          const sig = normalizeErrorLine(raw);
+          if (sig) seen.add(sig);
+        }
+      }
+      for (const sig of seen) {
+        counts.set(sig, (counts.get(sig) || 0) + 1);
         const list = samples.get(sig) || [];
-        if (list.length < 3 && !list.includes(id)) list.push(id);
+        if (list.length < 3) list.push(id);
         samples.set(sig, list);
       }
     }
+    return { counts, samples, sawTool };
+  };
+  const f = await scan(fIds);
+  const c = await scan(cIds);
+  const errors = [];
+  for (const [signature, filter_runs] of f.counts) {
+    if (filter_runs < minRuns) continue;
+    const compare_runs = c.counts.get(signature) || 0;
+    const filter_rate = fIds.length ? Number((filter_runs / fIds.length).toFixed(4)) : 0;
+    const compare_rate = cIds.length ? Number((compare_runs / cIds.length).toFixed(4)) : 0;
+    const delta = Number((filter_rate - compare_rate).toFixed(4));
+    const lift = compare_rate > 0 ? Number((filter_rate / compare_rate).toFixed(2)) : null;
+    errors.push({ signature, filter_runs, compare_runs, filter_rate, compare_rate, delta, lift, sample_run_ids: f.samples.get(signature) || [] });
   }
-  for (const entry of cRuns) {
-    for (const sig of extractRunSignatures(entry)) {
-      cCounts.set(sig, (cCounts.get(sig) || 0) + 1);
-    }
-  }
-  const ranked = [];
-  for (const [signature, filter_runs] of fCounts.entries()) {
-    const compare_runs = cCounts.get(signature) || 0;
-    const filter_rate = fN ? Number((filter_runs / fN).toFixed(4)) : 0;
-    const compare_rate = cN ? Number((compare_runs / cN).toFixed(4)) : 0;
-    const lift = Number((filter_rate - compare_rate).toFixed(4));
-    ranked.push({
-      signature,
-      filter_runs,
-      compare_runs,
-      filter_rate,
-      compare_rate,
-      lift,
-      sample_run_ids: samples.get(signature) || [],
-    });
-  }
-  ranked.sort((a, b) =>
-    (b.lift - a.lift) || (b.filter_runs - a.filter_runs) || a.signature.localeCompare(b.signature));
-  const positive = ranked.filter(r => r.lift > 0);
-  const chosen = positive.length > 0 && cN > 0 ? positive.slice(0, topK) : ranked.slice(0, topK);
+  errors.sort((a, b) => (b.delta - a.delta) || (b.filter_runs - a.filter_runs) || a.signature.localeCompare(b.signature));
   return {
-    sampled_filter: fN,
-    sampled_compare: cN,
-    top_errors: chosen,
+    step_scope: f.sawTool || c.sawTool ? 'ToolResult' : 'all_steps',
+    min_runs: minRuns,
+    runs_scanned_filter: fIds.length,
+    total_filter_runs: totalFilter,
+    runs_scanned_compare: cIds.length,
+    total_compare_runs: totalCompare,
+    top_errors: errors.slice(0, 20),
+    note: 'Older server fallback: scanned a sample of ToolResult steps via replay; upgrade maxq-server for whole-corpus top_errors.',
   };
 }
 
@@ -549,27 +539,6 @@ function formatGroups(rawGroups, { hasCompare, filterCount, otherCount, groupLim
     total_groups,
     ...(nextOffset !== null ? { returned_groups: groups.length, groups_truncated: true, next_group_offset: nextOffset } : {}),
   };
-}
-
-function trimContextExcerpts(context, maxChars) {
-  if (!Array.isArray(context)) return [];
-  return context.map(entry => {
-    if (!entry || !Array.isArray(entry.excerpts)) return entry;
-    let left = maxChars;
-    const excerpts = [];
-    for (const ex of entry.excerpts) {
-      if (left <= 0) break;
-      const text = typeof ex.text === 'string' ? ex.text : '';
-      if (text.length <= left) {
-        excerpts.push(ex);
-        left -= text.length;
-      } else {
-        excerpts.push({ ...ex, text: text.slice(0, left), truncated: true });
-        left = 0;
-      }
-    }
-    return { ...entry, excerpts };
-  });
 }
 
 function safeSlice(str, maxChars) {
@@ -676,13 +645,14 @@ export function operations(config) {
         group_order: z.enum(['-runs', 'runs', '-mean_reward', 'mean_reward', '-diff', 'key']).optional().describe('Sort order for groups (default -diff with compare, else -runs).'),
         bins: z.array(z.number()).min(1).max(64).optional().describe('Numeric bucket edges for numeric grouping.'),
         limit: z.number().int().min(0).max(100).default(10).describe('Max run_ids to return (0 with group for counts only).'),
-        after_id: runId.optional().describe('Cursor for paging run_ids in ascending id order; pass next_after_id from the previous call.'),
-        context: z.number().int().min(1).max(4000).optional().describe('Max chars of recent text context per selected run.'),
+        after_id: runId.optional().describe('Cursor for paging run_ids in id or -id order without changing count; pass next_after_id from the previous call.'),
+        context: z.number().int().min(1).max(4000).optional().describe('Max chars of step text per selected run (centered on searched text when filtering by text, else recent text).'),
         diverge: z.array(runId).length(2).optional().describe('Two run IDs [run_a, run_b]; returns divergence, the zero-based step where they first differ.'),
-        top_errors: z.boolean().default(false).describe('Rank top normalized error lines across up to 100 matching runs vs compare (or non-matching runs) by lift.'),
+        top_errors: z.boolean().default(false).describe('Rank top normalized ToolResult error lines across all matching runs vs compare (or non-matching runs), dropping lines seen in fewer than error_min_runs (default 3) runs.'),
+        error_min_runs: z.number().int().min(1).max(1000).optional().describe('Minimum matching runs required for a top_errors line (default 3).'),
         history: z.boolean().default(false).describe('Query imported history instead of editable runs.'),
       },
-      async ({ history, text, filter, compare, group_limit, group_offset, group_min_runs, group_order, after_id, top_errors, ...rest }) => {
+      async ({ history, text, filter, compare, group_limit, group_offset, group_min_runs, group_order, after_id, top_errors, error_min_runs, ...rest }) => {
         const filterIssues = makeFieldIssues();
         const compareIssues = makeFieldIssues();
         const groupIssues = makeFieldIssues();
@@ -691,37 +661,63 @@ export function operations(config) {
         if (rest.group) checkFieldName(rest.group, false, groupIssues, true);
         if (rest.order) checkFieldName(rest.order.replace(/^-/, ''), false, groupIssues);
         const textFilter = text !== undefined ? { step: { all: [{ text }] } } : undefined;
-        const cursorFilter = after_id !== undefined ? { field: ['id', 'gt', after_id] } : undefined;
-        const parts = [normFilter, textFilter, cursorFilter].filter(Boolean);
-        const combined = parts.length > 1 ? { all: parts } : parts[0];
+        const baseParts = [normFilter, textFilter].filter(Boolean);
+        const baseCombined = baseParts.length > 1 ? { all: baseParts } : baseParts[0];
         const plan = {
           ...rest,
-          ...(combined !== undefined ? { filter: combined } : {}),
+          ...(baseCombined !== undefined ? { filter: baseCombined } : {}),
           ...(normCompare !== undefined ? { compare: normCompare } : {}),
+          ...(after_id !== undefined ? { after_id } : {}),
+          ...(top_errors ? { top_errors: true } : {}),
+          ...(error_min_runs !== undefined ? { error_min_runs } : {}),
         };
         try {
           let out;
-          if (top_errors) {
-            const samplePlan = { ...plan, limit: 100, context: Math.max(rest.context ?? 0, 2500) };
-            const compareFilter = normCompare ?? (combined ? { not: combined } : undefined);
-            const primary = await api('s3/query', { body: { prefix, history, query: samplePlan } });
-            const baseline = compareFilter && primary.count > 0
-              ? await api('s3/query', { body: { prefix, history, query: { filter: compareFilter, limit: 100, context: 2500 } } })
-              : null;
-            const ranked = rankTopErrors(primary.context, baseline?.context, 20);
-            const trimmedCtx = rest.context
-              ? trimContextExcerpts((primary.context || []).slice(0, rest.limit), rest.context)
-              : [];
-            out = {
-              ...primary,
-              other_count: normCompare ? primary.other_count : null,
-              run_ids: Array.isArray(primary.run_ids) ? primary.run_ids.slice(0, rest.limit) : primary.run_ids,
-              scores: Array.isArray(primary.scores) ? primary.scores.slice(0, rest.limit) : primary.scores,
-              context: trimmedCtx,
-              ...ranked,
-            };
-          } else {
+          try {
             out = await api('s3/query', { body: { prefix, history, query: plan } });
+            if (out.top_errors && !Array.isArray(out.top_errors) && Array.isArray(out.top_errors.errors)) {
+              const te = out.top_errors;
+              out = {
+                ...out,
+                step_scope: te.step_scope,
+                min_runs: te.min_runs,
+                runs_scanned_filter: te.runs_scanned_filter,
+                total_filter_runs: te.total_filter_runs,
+                runs_scanned_compare: te.runs_scanned_compare,
+                total_compare_runs: te.total_compare_runs,
+                top_errors: te.errors,
+              };
+            }
+          } catch (err) {
+            if (!isUnknownQueryField(err)) throw err;
+            const op = rest.order === '-id' ? 'lt' : 'gt';
+            const fbParts = [normFilter, textFilter, after_id !== undefined ? { field: ['id', op, after_id] } : undefined].filter(Boolean);
+            const fbFilter = fbParts.length > 1 ? { all: fbParts } : fbParts[0];
+            const fbPlan = {
+              ...rest,
+              ...(fbFilter !== undefined ? { filter: fbFilter } : {}),
+              ...(normCompare !== undefined ? { compare: normCompare } : {}),
+            };
+            if (top_errors) {
+              const primary = await api('s3/query', { body: { prefix, history, query: { ...fbPlan, limit: Math.max(rest.limit, 25) } } });
+              const cmpFilter = normCompare ?? (fbFilter ? { not: fbFilter } : undefined);
+              const baseline = cmpFilter && primary.count > 0
+                ? await api('s3/query', { body: { prefix, history, query: { filter: cmpFilter, limit: 25 } } })
+                : null;
+              const ranked = await fallbackTopErrors(record, primary.run_ids || [], baseline?.run_ids || [], primary.count, baseline?.count ?? 0, error_min_runs ?? 3);
+              out = {
+                ...primary,
+                run_ids: Array.isArray(primary.run_ids) ? primary.run_ids.slice(0, rest.limit) : primary.run_ids,
+                scores: Array.isArray(primary.scores) ? primary.scores.slice(0, rest.limit) : primary.scores,
+                ...ranked,
+              };
+            } else {
+              out = await api('s3/query', { body: { prefix, history, query: fbPlan } });
+            }
+            if (after_id !== undefined) {
+              out.remaining_count = out.count;
+              out.note = (out.note ? out.note + ' ' : '') + 'Older server fallback: count reflects remaining runs after after_id, not the unfiltered total.';
+            }
           }
           const grouped = formatGroups(out.groups, {
             hasCompare: Boolean(normCompare),
@@ -734,7 +730,7 @@ export function operations(config) {
           });
           out = { ...out, ...grouped };
           if (!rest.diverge && out.divergence === null) delete out.divergence;
-          if ((!rest.order || rest.order === 'id') && rest.limit > 0 && Array.isArray(out.run_ids) &&
+          if ((!rest.order || rest.order === 'id' || rest.order === '-id') && rest.limit > 0 && Array.isArray(out.run_ids) &&
               out.run_ids.length === rest.limit && out.count > out.run_ids.length) {
             out.next_after_id = out.run_ids.at(-1);
           }
@@ -820,6 +816,7 @@ export function operations(config) {
           const totalSteps = views.length;
           const failedIndices = new Set();
           const pairedResultIndices = new Set();
+          const derivedErrorLines = new Map();
           for (let i = 0; i < totalSteps; i++) {
             if (!isFailed(views[i])) continue;
             failedIndices.add(i);
@@ -827,7 +824,16 @@ export function operations(config) {
               pairedResultIndices.add(j);
             }
           }
-          const priorityFail = [...new Set([...failedIndices, ...pairedResultIndices])].sort((a, b) => a - b);
+          if (failed_only && failedIndices.size === 0) {
+            const hasTool = views.some(v => v.role === 'ToolResult');
+            for (let i = 0; i < totalSteps; i++) {
+              const role = views[i].role;
+              if (hasTool ? role !== 'ToolResult' : (role === 'System' || role === 'User')) continue;
+              const hit = firstErrorLine(views[i].text);
+              if (hit) derivedErrorLines.set(i, hit);
+            }
+          }
+          const priorityFail = [...new Set([...failedIndices, ...pairedResultIndices, ...derivedErrorLines.keys()])].sort((a, b) => a - b);
           const pickHeadTail = (arr, cap) => {
             if (arr.length <= cap) return arr;
             const head = Math.floor(cap / 2);
@@ -842,7 +848,7 @@ export function operations(config) {
             const hi = Math.min(end_step ?? (totalSteps - 1), totalSteps - 1);
             const range = [];
             for (let i = lo; i <= hi; i++) {
-              if (!failed_only || failedIndices.has(i) || pairedResultIndices.has(i) || i === totalSteps - 1) range.push(i);
+              if (!failed_only || failedIndices.has(i) || pairedResultIndices.has(i) || derivedErrorLines.has(i) || i === totalSteps - 1) range.push(i);
             }
             selectedIndices = range.slice(0, 200);
             stepsTruncated = range.length > 200;
@@ -872,12 +878,14 @@ export function operations(config) {
             const v = views[idx];
             const failed = failedIndices.has(idx);
             const paired = pairedResultIndices.has(idx);
+            const derivedHit = derivedErrorLines.get(idx);
             const entry = {
               step_idx: v.step_idx, role: v.role, token_len: v.token_len, reward: v.reward,
               tools: v.tool_calls.map(t => t.name),
             };
             if (failed) entry.failed = true;
-            return { entry, text: v.text, failed, paired };
+            if (derivedHit) entry.derived_error = true;
+            return { entry, text: derivedHit || v.text, failed, paired: paired || Boolean(derivedHit) };
           });
 
           // Allocate preview budget: final 2 steps first (never starved), then failed/paired (320c), then last 5, first 2, then middle.
@@ -903,13 +911,20 @@ export function operations(config) {
           for (let i = Math.max(0, entries.length - 5); i < entries.length; i++) assignPreview(entries[i], 160, 200);
           for (let i = 0; i < Math.min(2, entries.length); i++) assignPreview(entries[i], 160, 200);
           for (const item of entries) assignPreview(item, 120, 160);
+          const replayHint = failed_only && failedIndices.size === 0
+            ? (derivedErrorLines.size > 0
+              ? 'No structured exit_code or is_error metadata was recorded on this run; showing ToolResult steps matching error text (derived_error=true) plus the final step.'
+              : 'No structured exit_code or is_error metadata and no error-pattern ToolResult steps were found; returning only the final step. Omit failed_only or pass start_step/end_step to inspect earlier steps.')
+            : undefined;
           return {
             run: meta,
             atif: data.atif != null,
             total_steps: totalSteps,
             ...(failedIndices.size ? { total_failed_steps: failedIndices.size } : {}),
+            ...(failed_only && failedIndices.size === 0 ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
             steps: entries.map(x => x.entry),
             steps_truncated: stepsTruncated,
+            ...(replayHint ? { hint: replayHint } : {}),
           };
         }
         if (!views.length) throw fail('This run has no steps. Use search to select another run.', { code: 'invalid_step' });

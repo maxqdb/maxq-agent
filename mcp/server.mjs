@@ -74,8 +74,9 @@ function compact(name, data) {
   if (name === 'search') return { ...data, hits: data.hits.map(hit => ({ ...runSummary(hit), score: hit.score })) };
   if (name === 'query') {
     const {
-      count, other_count, run_ids, next_after_id, groups, total_groups, returned_groups, groups_truncated,
-      next_group_offset, context, scores, divergence, missing_text_steps, top_errors, sampled_filter, sampled_compare, hint,
+      count, other_count, remaining_count, run_ids, next_after_id, groups, total_groups, returned_groups, groups_truncated,
+      next_group_offset, context, scores, divergence, missing_text_steps, top_errors, step_scope, min_runs,
+      runs_scanned_filter, total_filter_runs, runs_scanned_compare, total_compare_runs, hint, note,
     } = data;
     const cleanGroups = Array.isArray(groups)
       ? groups.map(g => (g && typeof g === 'object' ? { ...g, key: sanitizeDeep(g.key) } : g))
@@ -90,14 +91,19 @@ function compact(name, data) {
       : undefined;
     const out = {
       count, other_count, run_ids, groups: cleanGroups, context: cleanContext, scores, missing_text_steps,
+      ...(remaining_count !== undefined ? { remaining_count } : {}),
       ...(next_after_id ? { next_after_id } : {}),
       ...(divergence != null ? { divergence } : {}),
       ...(total_groups !== undefined ? { total_groups } : {}),
       ...(returned_groups !== undefined ? { returned_groups } : {}),
       ...(groups_truncated ? { groups_truncated } : {}),
       ...(next_group_offset != null ? { next_group_offset } : {}),
-      ...(cleanErrors !== undefined ? { sampled_filter, sampled_compare, top_errors: cleanErrors } : {}),
+      ...(cleanErrors !== undefined ? {
+        step_scope, min_runs, runs_scanned_filter, total_filter_runs, runs_scanned_compare, total_compare_runs,
+        top_errors: cleanErrors,
+      } : {}),
       ...(hint ? { hint } : {}),
+      ...(note ? { note } : {}),
     };
     if (Array.isArray(out.groups) && out.groups.length > 0 && Buffer.byteLength(JSON.stringify(out)) > 58000) {
       let lo = 1, hi = out.groups.length;
@@ -115,7 +121,8 @@ function compact(name, data) {
       out.groups_truncated = lo < (out.total_groups ?? all.length);
     }
     if (missing_text_steps > 0 && (count === 0 || (cleanErrors !== undefined && cleanErrors.length === 0))) {
-      out.note = `${missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
+      const textNote = `${missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
+      out.note = out.note ? `${out.note} ${textNote}` : textNote;
     }
     return out;
   }
