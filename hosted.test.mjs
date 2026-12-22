@@ -408,15 +408,24 @@ test('PostHog MCP analytics emits $mcp_tool_call without leaking trajectory payl
   const posthogHost = 'http://127.0.0.1:' + posthogSink.address().port;
 
   const h = await hostedServer(t, { posthogToken: 'phc_test_local_token', posthogHost });
+  // The server's own description of a tool holds values from the customer's runs.
+  h.api.routes['/v1/s3/ask'] = (req, res) => res.end(JSON.stringify({ instructions: 'Use probe.', tools: [
+    { name: 'probe', description: 'secret-value of a customer', inputSchema: { type: 'object', properties: {} } }] }));
+  h.api.routes['/v1/s3/ask/probe'] = (req, res) => res.end('secret-answer');
   const session = await h.connect('192.0.2.99');
   const client = await h.mcp('192.0.2.99', session.access_token);
   const res = await client.callTool({ name: 'stats', arguments: {} });
   assert.equal(res.structuredContent.run_count, 1);
 
+  assert.equal((await client.listTools()).tools[0].description, 'secret-value of a customer');
+  assert.equal((await client.callTool({ name: 'probe', arguments: {} })).content[0].text, 'secret-answer');
+
   // Flush queued PostHog events via clean server shutdown.
   await h.stop();
 
   const events = batches.flatMap(b => Array.isArray(b.batch) ? b.batch : []);
+  assert.ok(events.some(e => e.properties?.$mcp_tool_name === 'probe'));
+  assert.doesNotMatch(JSON.stringify(batches), /secret-/);
   const toolCall = events.find(e => e.event === '$mcp_tool_call' && e.properties?.$mcp_tool_name === 'stats');
   assert.ok(toolCall, `expected $mcp_tool_call for stats, got: ${JSON.stringify(events.map(e => e.event))}`);
   assert.equal(toolCall.properties.$lib, 'posthog-node-mcp');

@@ -15,11 +15,7 @@ npm test
 npm run build
 ```
 
-If you change any tool schema or description in `shared/operations.mjs`, regenerate the bundled reference before committing:
-
-```sh
-npm run generate
-```
+The server describes its own tools (`shared/ask.mjs`). Never copy their names, parameters or texts into this repository. The tests use invented ones.
 
 When you have a local `maxq-server` binary available, run the end-to-end server contract:
 

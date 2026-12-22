@@ -72,59 +72,38 @@ function compactStats(data) {
   return out;
 }
 
+const QUERY_FIELDS = ['count', 'other_count', 'run_ids', 'groups', 'context', 'scores', 'missing_text_steps'];
+// Only shown when they say something.
+const QUERY_EXTRAS = ['remaining_count', 'next_after_id', 'divergence', 'total_groups', 'returned_groups', 'groups_truncated',
+  'next_group_offset', 'step_scope', 'min_runs', 'runs_scanned_filter', 'total_filter_runs', 'runs_scanned_compare',
+  'total_compare_runs', 'top_errors', 'hint', 'note'];
+
 function compact(name, data) {
   if (name === 'stats') return compactStats(data);
   if (name === 'search') return { ...data, hits: data.hits.map(hit => ({ ...runSummary(hit), score: hit.score })) };
   if (name === 'query') {
-    const {
-      count, other_count, remaining_count, run_ids, next_after_id, groups, total_groups, returned_groups, groups_truncated,
-      next_group_offset, context, scores, divergence, missing_text_steps, top_errors, step_scope, min_runs,
-      runs_scanned_filter, total_filter_runs, runs_scanned_compare, total_compare_runs, hint, note,
-    } = data;
-    const cleanGroups = Array.isArray(groups)
-      ? groups.map(g => (g && typeof g === 'object' ? { ...g, key: sanitizeDeep(g.key) } : g))
-      : groups;
-    const cleanContext = Array.isArray(context)
-      ? context.map(entry => entry && Array.isArray(entry.excerpts)
-        ? { ...entry, excerpts: entry.excerpts.map(ex => ({ ...ex, text: sanitizeText(ex.text) })) }
-        : entry)
-      : context;
-    const cleanErrors = Array.isArray(top_errors)
-      ? top_errors.map(e => ({ ...e, signature: sanitizeText(e.signature) }))
-      : undefined;
-    const out = {
-      count, other_count, run_ids, groups: cleanGroups, context: cleanContext, scores, missing_text_steps,
-      ...(remaining_count !== undefined ? { remaining_count } : {}),
-      ...(next_after_id ? { next_after_id } : {}),
-      ...(divergence != null ? { divergence } : {}),
-      ...(total_groups !== undefined ? { total_groups } : {}),
-      ...(returned_groups !== undefined ? { returned_groups } : {}),
-      ...(groups_truncated ? { groups_truncated } : {}),
-      ...(next_group_offset != null ? { next_group_offset } : {}),
-      ...(cleanErrors !== undefined ? {
-        step_scope, min_runs, runs_scanned_filter, total_filter_runs, runs_scanned_compare, total_compare_runs,
-        top_errors: cleanErrors,
-      } : {}),
-      ...(hint ? { hint } : {}),
-      ...(note ? { note } : {}),
-    };
-    if (Array.isArray(out.groups) && out.groups.length > 0 && Buffer.byteLength(JSON.stringify(out)) > 58000) {
-      let lo = 1, hi = out.groups.length;
-      const all = out.groups;
+    const out = {};
+    for (const key of QUERY_FIELDS) out[key] = data[key];
+    for (const key of QUERY_EXTRAS) if (data[key] || data[key] === 0) out[key] = data[key];
+    if (Array.isArray(out.groups)) out.groups = out.groups.map(g => g && typeof g === 'object' ? { ...g, key: sanitizeDeep(g.key) } : g);
+    if (Array.isArray(out.context)) out.context = out.context.map(entry => entry && Array.isArray(entry.excerpts)
+      ? { ...entry, excerpts: entry.excerpts.map(ex => ({ ...ex, text: sanitizeText(ex.text) })) } : entry);
+    if (out.top_errors) out.top_errors = out.top_errors.map(e => ({ ...e, signature: sanitizeText(e.signature) }));
+    const all = out.groups, fits = () => Buffer.byteLength(JSON.stringify(out)) <= 58000;
+    if (all?.length && !fits()) {
+      const total = out.total_groups ?? all.length;
+      const show = n => Object.assign(out, { groups: all.slice(0, n), returned_groups: n, groups_truncated: n < total });
+      let lo = 1, hi = all.length;
       while (lo < hi) {
         const mid = (lo + hi + 1) >> 1;
-        out.groups = all.slice(0, mid);
-        out.returned_groups = mid;
-        out.groups_truncated = true;
-        if (Buffer.byteLength(JSON.stringify(out)) <= 58000) lo = mid;
+        show(mid);
+        if (fits()) lo = mid;
         else hi = mid - 1;
       }
-      out.groups = all.slice(0, lo);
-      out.returned_groups = lo;
-      out.groups_truncated = lo < (out.total_groups ?? all.length);
+      show(lo);
     }
-    if (missing_text_steps > 0 && (count === 0 || (cleanErrors !== undefined && cleanErrors.length === 0))) {
-      const textNote = `${missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
+    if (out.missing_text_steps > 0 && (out.count === 0 || out.top_errors?.length === 0)) {
+      const textNote = `${out.missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
       out.note = out.note ? `${out.note} ${textNote}` : textNote;
     }
     return out;

@@ -148,10 +148,6 @@ test('CLI and MCP return the same scoped stats over HTTP', async t => {
   assert.deepEqual(requests, Array(2).fill(['GET', '/v1/namespaces/lab%2Fsample/stats', true]));
 });
 
-test('bundled operation reference follows the tool schemas', () => {
-  assert.equal(readFileSync(join(root, 'skills/maxq/references/operations.md'), 'utf8'), reference());
-});
-
 test('profile discovery and shell completion stay local', t => {
   const HOME = mkdtempSync(join(tmpdir(), 'maxq-profiles-'));
   t.after(() => rmSync(HOME, { recursive: true, force: true }));

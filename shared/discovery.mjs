@@ -6,7 +6,7 @@ export function schemas(tools) {
     [name, { title: t.title, description: t.description, write: t.write, input: z.toJSONSchema(t.schema, { io: 'input' }) }]));
 }
 
-export function reference(modes = ['read', 'write', 'audit']) {
+export function reference(modes) {
   const lines = ['# MaxQ operations', ''];
   const entries = new Map();
   for (const mode of modes) {

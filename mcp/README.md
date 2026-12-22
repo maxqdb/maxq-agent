@@ -8,7 +8,7 @@ For read access, point any client with OAuth 2.1 at the hosted server.
 https://mcp.maxquery.dev/mcp
 ```
 
-Sign in, approve access, and ask your agent to call `stats`. Zero runs still confirms access.
+Sign in, approve access, and ask your agent how many runs there are. Zero runs still confirms access.
 
 Use [local stdio](#local) for clients without OAuth, `fork` writes, or tenant `audit` access.
 
@@ -42,11 +42,15 @@ In `mcpServers`, use the path that `command -v maxq-mcp` printed.
 }
 ```
 
-Restart the client and call `stats`. Clients with MCP Skills load `skill://maxq/SKILL.md`. Others can read `maxq://guide`, `maxq://operations`, and `maxq://runs/{run}`.
+Restart the client. Clients with MCP Skills load `skill://maxq/SKILL.md`. Others can read `maxq://guide`, `maxq://operations`, and `maxq://runs/{run}`.
 
 ## Tools by profile
 
-| Profile | Tools |
+A current server describes its own read-only tools, among them `sql`. They replace the read tools below, unless `MAXQ_ALL_TOOLS=1` is set.
+
+`save_to` writes all rows of a result to a file in the folder where the MCP server runs. It never replaces a file that it did not write itself.
+
+| Profile | Tools with an older server |
 | --- | --- |
 | Read | `stats`, `search`, `query`, `replay`, `model_input` |
 | Write | All read tools plus `fork` |
@@ -54,6 +58,6 @@ Restart the client and call `stats`. Clients with MCP Skills load `skill://maxq/
 
 Profiles store keys in plaintext in `~/.config/maxq` with owner-only permissions (`0600`) on Unix. Rotate a key with `maxq-mcp lab renew`. See [agent.md](https://app.maxquery.dev/agent.md) for environment-based credentials and audit setup.
 
-Results end with `tokens remaining: X`, the estimated tokens left out of that answer (`0` = complete, `+` = at least). It is not the agent's own budget. The first text block stays pure JSON.
+Results end with `tokens remaining: X`, the estimated tokens left out of that answer (`0` = complete, `+` = at least). It is not the agent's own budget. The older tools keep pure JSON in the first text block.
 
-Tool errors include a `hint` and a `retryable` flag. Never retry `fork` automatically. If its outcome is uncertain, check the child ID and reuse its `child_run_id` to retry.
+Errors of the older tools include a `hint` and a `retryable` flag. Never retry `fork` automatically. If its outcome is uncertain, check the child ID and reuse its `child_run_id` to retry.

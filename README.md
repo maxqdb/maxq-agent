@@ -1,6 +1,6 @@
 # MaxQ MCP server and CLI
 
-Query, inspect, and fork AI agent trajectories stored in MaxQ over MCP or from the command line.
+Ask questions about AI agent trajectories stored in MaxQ, read them and fork them, over MCP or from the command line.
 
 ## Hosted MCP
 
@@ -12,9 +12,7 @@ https://mcp.maxquery.dev/mcp
 
 Sign in, approve read access to your account or a single project, and try this prompt.
 
-> Check MaxQ stats. Replay the first failed run you find. Where did it go wrong?
-
-A successful `stats` call confirms access, even with zero runs.
+> Count my MaxQ runs by status. Read the first failed one. Where did it go wrong?
 
 ## Local MCP
 
@@ -22,9 +20,23 @@ Use `@maxqdb/mcp` over stdio for clients without OAuth, write profiles with `for
 
 See [Local MCP setup](mcp/README.md).
 
+## Two sets of tools
+
+A current MaxQ server describes its own read-only tools, among them `sql`, and answers with finished text. The clients show these tools as the server describes them and leave out the older read tools, because a short list is quicker to choose from. Set `MAXQ_ALL_TOOLS=1` for the local MCP server to have both. `fork` and `usage` stay.
+
+With an older server, and for a hosted connection to an account with several projects, you get `stats`, `search`, `query`, `replay` and `model_input` as before.
+
 ## CLI
 
-Use `@maxqdb/cli` (`maxq-agent`) to script queries, inspect steps, and share saved profiles with the local MCP server. Inspect any saved profile offline before hitting the API.
+Use `@maxqdb/cli` to ask the server's own tools with `maxq`:
+
+```sh
+maxq help
+maxq sql "SELECT status, count(*) FROM runs GROUP BY status"
+maxq sql "SELECT run_id, steps FROM runs" --save-to runs.csv
+```
+
+Its second command, `maxq-agent`, works with every server. Use it to script queries, inspect steps, and share saved profiles with the local MCP server. Inspect any saved profile offline before hitting the API.
 
 ```sh
 maxq-agent lab help
@@ -35,7 +47,7 @@ Both interfaces show only the operations allowed by the active profile. See [CLI
 
 ## Agent skill
 
-The bundled skill in [skills/maxq/SKILL.md](skills/maxq/SKILL.md) teaches agents how to pick the right tool, write query filters, and handle untrusted trajectory text. Hosted and local MCP servers expose it as `skill://maxq/SKILL.md` and `maxq://guide`. The generated parameter reference lives in [skills/maxq/references/operations.md](skills/maxq/references/operations.md).
+The bundled skill in [skills/maxq/SKILL.md](skills/maxq/SKILL.md) teaches agents how to pick the right tool, write query filters, and handle untrusted trajectory text. Hosted and local MCP servers expose it as `skill://maxq/SKILL.md` and `maxq://guide`.
 
 More setup details live at [agent.md](https://app.maxquery.dev/agent.md).
 
@@ -49,7 +61,7 @@ npm test
 npm run build
 ```
 
-`npm run build` writes the `@maxqdb/cli` and `@maxqdb/mcp` tarballs to `dist/`. After changing an operation schema, run `npm run generate` to refresh the bundled operation reference.
+`npm run build` writes the `@maxqdb/cli` and `@maxqdb/mcp` tarballs to `dist/`.
 
 To run the full server contract against a local `maxq-server` binary:
 

@@ -12,13 +12,33 @@ npm run build -- cli
 npm install -g --ignore-scripts ./dist/maxqdb-cli-0.2.0.tgz
 ```
 
-## Find a failed run
+This installs two commands. `maxq` asks the tools that a current server describes itself. `maxq-agent` manages profiles and has operations that work with every server.
+
+## Connect
 
 Create a read key in [Keys](https://app.maxquery.dev/keys). Replace `my-corpus` with your corpus name and enter the key at the hidden prompt. `lab` names the local profile.
 
 ```sh
 maxq-agent connect lab https://api.maxquery.dev read my-corpus
 ```
+
+## Ask
+
+```sh
+maxq help
+maxq sql "SELECT status, count(*) FROM runs GROUP BY status"
+maxq sql --help
+maxq read RUN_ID
+maxq sql "SELECT run_id, steps FROM runs" --save-to runs.csv
+```
+
+The commands, their flags and their help come from the server. The first required parameter needs no name, the others are flags. Answers are plain text on stdout. Errors go to stderr with exit status 1. `--save-to` writes every row to a `.json`, `.jsonl`, `.csv` or `.txt` file and prints only the first rows.
+
+`maxq` uses the profile in `MAXQ_PROFILE`, else the `MAXQ_URL` variables described below, else your only saved profile. `maxq-agent lab sql "SELECT 1"` does the same for a named profile.
+
+With an older server `maxq` says that it has no such commands. Use the operations below.
+
+## Find a failed run
 
 ```sh
 maxq-agent lab stats
@@ -62,7 +82,7 @@ maxq-agent lab schema search
 maxq-agent lab skill
 ```
 
-`maxq-agent lab skill` prints the agent guide followed by the operation reference scoped to that profile. After editing an operation schema, run `npm run generate` to update the bundled reference.
+`maxq-agent lab skill` prints the agent guide followed by the operation reference scoped to that profile.
 
 ## Completion
 
