@@ -26,8 +26,12 @@ function cli(env, ...args) {
   const out = spawnSync(process.execPath, [join(root, 'cli/cli.mjs'), ...args], {
     env: { PATH: process.env.PATH, ...env }, encoding: 'utf8',
   });
-  return { status: out.status, stdout: out.stdout, get json() { return JSON.parse(out.stdout || out.stderr); } };
+  // An operation ends with its tokens line on stderr. stdout, or the error before that line, is pure JSON.
+  const [, problem, line] = /^([^]*?)(?:(tokens remaining: .*)\n)?$/.exec(out.stderr);
+  return { status: out.status, stdout: out.stdout, line, get json() { return JSON.parse(out.stdout || problem); } };
 }
+
+const tokensLine = /^tokens remaining: (\d+)\+?$/;
 
 async function mcp(env, era = 'auto') {
   const client = new Client({ name: 'test', version: '1' }, { versionNegotiation: { mode: era } });
@@ -36,10 +40,20 @@ async function mcp(env, era = 'auto') {
   }));
   const call = async (name, args = {}) => {
     const result = await client.callTool({ name, arguments: args });
-    const text = result.content[0].text;
+    const [{ text }, last] = result.content;
+    // Every result ends with the line, and shows it in both forms a client may pass to the model.
+    assert.equal(result.content.length, 2);
+    assert.match(last.text, tokensLine);
+    if (!result.isError) {
+      const { tokens_remaining, tokens_remaining_line, ...rest } = result.structuredContent;
+      assert.deepEqual(rest, JSON.parse(text));
+      assert.equal(tokens_remaining, Number(tokensLine.exec(last.text)[1]));
+      assert.equal(tokens_remaining_line, last.text);
+      assert.equal(Object.keys(result.structuredContent).at(-1), 'tokens_remaining_line');
+    }
     // The MCP SDK rejects schema violations itself, in plain text, before the tool runs.
     const data = text.startsWith('{') ? JSON.parse(text) : { rejected: text };
-    return { error: Boolean(result.isError), data };
+    return { error: Boolean(result.isError), data, line: last.text };
   };
   return { client, call };
 }
@@ -129,7 +143,7 @@ test('CLI and MCP return the same scoped stats over HTTP', async t => {
   assert.deepEqual(JSON.parse(stdout), stats);
   const { client, call } = await mcp(env);
   t.after(() => client.close());
-  assert.deepEqual(await call('stats'), { error: false, data: stats });
+  assert.deepEqual(await call('stats'), { error: false, data: stats, line: 'tokens remaining: 0' });
   assert.deepEqual(requests, Array(2).fill(['GET', '/v1/namespaces/lab%2Fsample/stats', true]));
 });
 
@@ -214,11 +228,13 @@ test('every operation works against maxq-server', { skip }, async t => {
     assert.equal(viaCli.status, 0, name + ' failed in the CLI: ' + JSON.stringify(viaCli.json));
     const viaMcp = await call(name, args);
     assert.equal(viaMcp.error, false, name + ' failed in MCP: ' + JSON.stringify(viaMcp.data));
-    return { cli: viaCli.json, mcp: viaMcp.data };
+    assert.match(viaCli.line, tokensLine);
+    return { cli: viaCli.json, mcp: viaMcp.data, line: viaMcp.line, cliLine: viaCli.line };
   };
 
   const stats = await ok('stats');
   assert.equal(stats.mcp.run_count, 3);
+  assert.deepEqual([stats.line, stats.cliLine], Array(2).fill('tokens remaining: 0'));
   assert.equal(stats.mcp.estimated_monthly_cost_usd, undefined);
   assert.equal(stats.mcp.counters, undefined);
 
@@ -235,6 +251,11 @@ test('every operation works against maxq-server', { skip }, async t => {
   const rest = await ok('search', { limit: 2, offset: 2 });
   assert.equal(rest.mcp.hits.length, 1);
   assert.equal(rest.mcp.next_offset, null);
+  assert.equal(rest.line, 'tokens remaining: 0');
+  // One more hit is known. It is sized like the two shown.
+  assert.ok(first.line.endsWith('+'));
+  const shown = Buffer.byteLength(JSON.stringify(first.mcp.hits)) / 2 / 3.4;
+  assert.ok(Math.abs(parseInt(first.line.split(': ')[1]) - shown) < 2, first.line);
   assert.equal((await ok('search', { since_ns: '18446744073709551615' })).mcp.hits.length, 0);
   assert.match((await call('search', { since_ns: '18446744073709551616' })).data.rejected, /since_ns/);
 
@@ -302,8 +323,11 @@ test('every operation works against maxq-server', { skip }, async t => {
   assert.equal(cli(audit, 'env', 'usage').json.run_count, 4);
   const records = cli(audit, 'env', 'audit', '{"limit":2}').json.records;
   assert.equal(records.length, 2);
+  assert.match(cli(audit, 'env', 'audit', '{"limit":2}').line, /^tokens remaining: 0\+$/);
+  assert.equal(cli(audit, 'env', 'usage').line, 'tokens remaining: 0');
   assert.match(records[0].event_hash, /^[0-9a-f]{64}$/);
   assert.equal(typeof records[0].timestamp_ns, 'string');
   const denied = cli({ ...env, MAXQ_API_KEY: 'not-a-key' }, 'env', 'stats').json;
   assert.equal(denied.status, 401);
+  assert.equal(cli({ ...env, MAXQ_API_KEY: 'not-a-key' }, 'env', 'stats').line, 'tokens remaining: 0');
 });

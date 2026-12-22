@@ -177,7 +177,8 @@ async function hostedServer(t, { clock, posthogToken, posthogHost } = {}) {
 
 const toolError = result => {
   assert.equal(result.isError, true);
-  return JSON.parse(result.content[0].text);
+  const [, left] = /^tokens remaining: (\d+)\+?$/.exec(result.content.at(-1).text);
+  return { ...JSON.parse(result.content[0].text), left: Number(left) };
 };
 
 test('a flood from one address is throttled on register, authorize and token', async t => {
@@ -360,6 +361,7 @@ test('tool calls cannot fan out or buffer unbounded data', async t => {
     };
     const tooLarge = toolError(await client.callTool({ name: 'replay', arguments: { run: '7', step: 0 } }));
     assert.equal(tooLarge.error, 'too_large');
+    assert.ok(tooLarge.left >= 4 * 2 ** 20 / 3.4, String(tooLarge.left));
   }
 
   // Calls in flight share 5 MB of response bytes. While one call holds about 3.9 MB, another

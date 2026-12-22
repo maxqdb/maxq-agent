@@ -13,11 +13,27 @@ const predicate = z.looseObject({});
 export const namespaceId = z.string().max(128).regex(/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/)
   .refine(s => !s.includes('..') && !s.split('/').includes('.'));
 
-// Strip ANSI terminal escapes and hidden Unicode bidi/format overrides from untrusted trajectory text.
+// Strip ANSI escapes and hidden bidi overrides from untrusted trajectory text.
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const HIDDEN_BIDI = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]/g;
 export function sanitizeText(value) {
   return typeof value === 'string' ? value.replace(ANSI_ESCAPE, '').replace(HIDDEN_BIDI, '') : value;
+}
+
+// What a reply left out: rows available per result field, cut text, refused bytes, and more if that is a minimum.
+export const UNSEEN = Symbol('unseen');
+
+// Bytes per token, measured with two public tokenizers on real replies: 3.0-3.7, and 1.7-1.9 for lists of IDs.
+const tokens = text => Buffer.byteLength(text) / (text.match(/\d/g)?.length > text.length / 4 ? 1.7 : 3.4);
+
+// Sizes unseen rows like the average shown row. This is not the caller's own budget.
+export function remaining(shown, { rows = {}, cut = '', bytes = 0, more } = {}) {
+  let left = tokens(cut) + bytes / 3.4;
+  for (const [field, available] of Object.entries(rows)) {
+    const page = shown[field];
+    if (page?.length) left += Math.max(0, available - page.length) * tokens(JSON.stringify(page)) / page.length;
+  }
+  return `tokens remaining: ${Math.ceil(left)}${more ? '+' : ''}`;
 }
 
 export const targetSettings = z.object({
@@ -53,7 +69,7 @@ function fail(message, fields) {
   return Object.assign(new Error(message), fields);
 }
 
-// The server explains rejected input. Its text may quote request data, so bound it and keep it separate.
+// Server text may quote request data, so bound it and keep it separate.
 function serverError(text) {
   try {
     const { code, message } = JSON.parse(text);
@@ -63,24 +79,24 @@ function serverError(text) {
   return {};
 }
 
-// Hosted MCP passes a slot that caps each response and counts its bytes against a budget
-// shared by every tool call in the process. Local clients read responses whole.
+// Hosted MCP passes a slot that caps each response and all responses in flight. Local clients read them whole.
 async function readBody(response, slot) {
   if (!slot) return response.text().catch(() => '');
-  const tooLarge = () => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
-    code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
+  const tooLarge = bytes => fail(`MaxQ returned more than ${slot.limit / 2 ** 20} MB, the hosted read limit.`, {
+    [UNSEEN]: { bytes, more: true }, code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
   });
-  if (Number(response.headers.get('content-length')) > slot.limit) {
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > slot.limit) {
     await response.body?.cancel().catch(() => {});
-    throw tooLarge();
+    throw tooLarge(declared);
   }
   const chunks = [];
   let size = 0;
   try {
-    // Leaving the loop early cancels the stream, so the rest is never buffered.
+    // Leaving the loop early cancels the stream.
     for await (const chunk of response.body ?? []) {
       size += chunk.byteLength;
-      if (size > slot.limit) throw tooLarge();
+      if (size > slot.limit) throw tooLarge(size);
       if (!slot.take(chunk.byteLength)) throw fail('MaxQ is reading too much data for other calls right now.', {
         code: 'busy', retryable: true, next: 'Retry in a few seconds.',
       });
@@ -88,7 +104,7 @@ async function readBody(response, slot) {
     }
   } catch (error) {
     if (error.code === 'too_large' || error.code === 'busy') throw error;
-    return ''; // Same as a failed text(): the caller reports an invalid or failed response.
+    return ''; // The caller reports a failed response.
   }
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
@@ -118,7 +134,7 @@ export async function request(config, path, { query, body, uncertain } = {}) {
   if (!response.ok) {
     const status = response.status;
     const { code, detail } = serverError(text);
-    // A route this server does not serve answers 404 with no body. A missing run or namespace explains itself.
+    // An unserved route answers 404 with no body.
     if (status === 404 && !code) throw fail('This MaxQ server does not serve this operation. ' +
       'Check that the API origin points to maxq-server and update the MaxQ tools.', { code: 'unsupported', status });
     if (uncertain && (status === 408 || status >= 500)) throw fail(uncertain, { code: code || 'http_' + status, status });
@@ -191,19 +207,15 @@ function stepView(step, idx, offset, tokenizer, tokens) {
   const { role, timestamp_ns, latency_us, reward, tool_calls, attributes } = step;
   const view = { step_idx: idx, role, token_offset: offset, token_len: step.tokens.length,
     timestamp_ns, latency_us, reward, tool_calls, attributes };
-  // Byte-level runs carry their text in the token IDs; other runs may store text in chat attributes.
-  if (tokenizer?.name === 'utf8-bytes' && step.tokens.every(t => t < 256)) {
-    const text = Buffer.from(step.tokens).toString('utf8');
+  // Byte-level runs carry text in token IDs, others in chat attributes.
+  const text = tokenizer?.name === 'utf8-bytes' && step.tokens.every(t => t < 256)
+    ? Buffer.from(step.tokens).toString('utf8') : extractChatAttrText(attributes);
+  if (text !== undefined) {
     view.text = text.slice(0, 8000);
     view.text_truncated = text.length > 8000;
-  } else {
-    const attrText = extractChatAttrText(attributes);
-    if (attrText) {
-      view.text = attrText.slice(0, 8000);
-      view.text_truncated = attrText.length > 8000;
-    }
+    view[UNSEEN] = text.slice(8000);
   }
-  // Avoid duplicating message JSON in attributes when decoded view.text already carries it.
+  // view.text already carries the message.
   if (view.text !== undefined && attributes && typeof attributes === 'object' && 'maxq.chat.message' in attributes) {
     const slim = { ...attributes };
     delete slim['maxq.chat.message'];
@@ -242,7 +254,7 @@ function messages(steps) {
 
 const copied = step => step.is_copied_context ?? step.copied_context ?? false;
 
-// Mirrors rebuild_model_input in the Python SDK: logged prompt IDs are returned as recorded, never retokenized.
+// Mirrors rebuild_model_input in the Python SDK. Logged prompt IDs are never retokenized.
 function modelInput(record, stepId, includeTokens) {
   if (record.atif == null) {
     throw fail('This run has no ATIF trajectory (standard engine run). Do not retry model_input on this run; call replay for zero-based engine steps instead.', {
@@ -250,7 +262,6 @@ function modelInput(record, stepId, includeTokens) {
       next: 'Call replay on this run (omit step for outline, or pass zero-based step).',
     });
   }
-  // Parse the stored document as recorded, keeping token IDs exact.
   const data = JSON.parse(record.atif);
   const steps = data.steps;
   if (stepId > steps.length + 1)
@@ -351,8 +362,7 @@ function formatFieldHint(issues) {
   return parts.length ? parts.join(' ') : undefined;
 }
 
-// Normalize unambiguous agent predicate shapes (object field form, status/role casing)
-// and record field diagnostics so zero-match results can give an exact hint.
+// Normalize unambiguous predicate shapes and record field problems for the zero-match hint.
 function normalizeExpr(expr, inStep = false, issues = makeFieldIssues()) {
   if (!expr || typeof expr !== 'object' || Array.isArray(expr)) return expr;
   const keys = Object.keys(expr);
@@ -584,7 +594,7 @@ export function operations(config) {
       },
       async args => {
         const data = await api('enterprise/audit', { query: args });
-        return { ...data, records: data.records?.map(r => ({ ...r, event_hash: hex(r.event_hash), prev_hash: hex(r.prev_hash) })) };
+        return { ...data, [UNSEEN]: { more: data.records?.length === args.limit }, records: data.records?.map(r => ({ ...r, event_hash: hex(r.event_hash), prev_hash: hex(r.prev_hash) })) };
       },
     ),
   };
@@ -627,7 +637,8 @@ export function operations(config) {
         if (until_ns) body.until_ns = JSON.rawJSON(until_ns);
         const data = await api('s3/record/search', { body });
         const hits = data.hits.slice(0, args.limit).map(tidyRun);
-        return { hits, next_offset: data.hits.length > args.limit ? args.offset + hits.length : null };
+        const more = data.hits.length > args.limit;
+        return { hits, next_offset: more ? args.offset + hits.length : null, [UNSEEN]: { rows: { hits: data.hits.length }, more } };
       },
     ),
     query: tool(
@@ -754,6 +765,17 @@ export function operations(config) {
             }
           }
           if (hintsList.length) out.hint = hintsList.join(' ');
+          // A short page is the last one. count ignores after_id, so it cannot size later pages.
+          const page = out.run_ids?.length;
+          const full = page > 0 && page === rest.limit;
+          const left = after_id === undefined ? out.count : out.remaining_count;
+          const ids = full && left || page;
+          out[UNSEEN] = {
+            rows: { run_ids: ids, scores: ids, context: ids, groups: out.total_groups - group_offset },
+            // The server returns at most 20 errors.
+            more: (full && left === undefined) || out.top_errors?.length >= 20 ||
+              out.context?.some(c => c?.excerpts?.some(e => e.truncated)),
+          };
           return out;
         } catch (error) {
           if (error.status === 400 || error.status === 422) {
@@ -842,7 +864,7 @@ export function operations(config) {
           };
 
           let selectedIndices;
-          let stepsTruncated = false;
+          let eligibleSteps = totalSteps;
           if (start_step !== undefined || end_step !== undefined) {
             const lo = Math.min(start_step ?? 0, totalSteps);
             const hi = Math.min(end_step ?? (totalSteps - 1), totalSteps - 1);
@@ -851,13 +873,13 @@ export function operations(config) {
               if (!failed_only || failedIndices.has(i) || pairedResultIndices.has(i) || derivedErrorLines.has(i) || i === totalSteps - 1) range.push(i);
             }
             selectedIndices = range.slice(0, 200);
-            stepsTruncated = range.length > 200;
+            eligibleSteps = range.length;
           } else if (failed_only) {
             const eligible = [...new Set([...priorityFail, ...(totalSteps ? [totalSteps - 1] : [])])].sort((a, b) => a - b);
+            eligibleSteps = eligible.length;
             if (eligible.length > 200) {
               const withoutFinal = eligible.filter(i => i !== totalSteps - 1);
               selectedIndices = [...pickHeadTail(withoutFinal, 199), totalSteps - 1].sort((a, b) => a - b);
-              stepsTruncated = true;
             } else {
               selectedIndices = eligible;
             }
@@ -869,7 +891,6 @@ export function operations(config) {
             for (const idx of pickHeadTail(failRemaining, Math.max(0, 200 - reserved.size))) reserved.add(idx);
             for (let i = 0; i < totalSteps && reserved.size < 200; i++) reserved.add(i);
             selectedIndices = [...reserved].sort((a, b) => a - b);
-            stepsTruncated = selectedIndices.length < totalSteps;
           } else {
             selectedIndices = views.map((_, i) => i);
           }
@@ -888,7 +909,7 @@ export function operations(config) {
             return { entry, text: derivedHit || v.text, failed, paired: paired || Boolean(derivedHit) };
           });
 
-          // Allocate preview budget: final 2 steps first (never starved), then failed/paired (320c), then last 5, first 2, then middle.
+          // Spend the preview budget on the final 2 steps, then failed or paired, last 5, first 2, and the middle.
           let previewBytes = 0;
           const PREVIEW_BUDGET = 16000;
           const assignPreview = (item, maxChars, maxBytes) => {
@@ -923,13 +944,14 @@ export function operations(config) {
             ...(failedIndices.size ? { total_failed_steps: failedIndices.size } : {}),
             ...(failed_only && failedIndices.size === 0 ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
             steps: entries.map(x => x.entry),
-            steps_truncated: stepsTruncated,
+            steps_truncated: eligibleSteps > entries.length,
+            [UNSEEN]: { rows: { steps: eligibleSteps } },
             ...(replayHint ? { hint: replayHint } : {}),
           };
         }
         if (!views.length) throw fail('This run has no steps. Use search to select another run.', { code: 'invalid_step' });
         if (step >= views.length) throw fail(`Use a zero-based step from 0 to ${views.length - 1}.`, { code: 'invalid_step' });
-        return { run: meta, step: views[step] };
+        return { run: meta, step: views[step], [UNSEEN]: { cut: views[step][UNSEEN] } };
       },
     ),
     model_input: tool(
@@ -955,7 +977,7 @@ export function operations(config) {
         child_run_id: run.optional().describe('Reuse the ID from a failed attempt so a retry cannot fork twice.'),
       },
       async ({ run, step, child_run_id }) => {
-        // The engine fork copies steps but not the ATIF document, which would leave a child that cannot be rebuilt.
+        // The engine fork does not copy the ATIF document, so the child could not be rebuilt.
         const parent = await record(run).catch(error => {
           error.retryable = false;
           throw error;

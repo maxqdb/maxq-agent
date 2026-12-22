@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { reference, schemas } from '../shared/discovery.mjs';
 import { scripts, suggestions } from './completion.mjs';
-import { operations } from '../shared/operations.mjs';
+import { UNSEEN, operations, remaining } from '../shared/operations.mjs';
 import { profiles, run } from '../shared/profile.mjs';
 
 const guide = () => readFileSync(new URL('../skills/maxq/SKILL.md', import.meta.url), 'utf8');
@@ -26,7 +26,7 @@ function discover(profile, command, args) {
   return null;
 }
 
-await run('maxq-agent', '<profile> <schema|operation> [JSON object]', (config, command, args, help) => {
+await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (config, command, args, help) => {
   const tools = operations(config);
   if (command === 'skill' && !args.length) {
     process.stdout.write(guide() + '\n' + reference([config.mode]));
@@ -43,6 +43,9 @@ await run('maxq-agent', '<profile> <schema|operation> [JSON object]', (config, c
   if (!Object.hasOwn(tools, command)) throw Object.assign(
     new Error('Available operations: schema, ' + Object.keys(tools).join(', ')), { code: 'unknown_operation' });
   if (args.length > 1) throw new Error(help.invoke);
+  // stdout stays pure JSON. The line follows it, or the error, on stderr.
+  let line = remaining();
+  process.on('exit', () => console.error(line));
   let input;
   try { input = JSON.parse(args[0] ?? '{}'); }
   catch { throw Object.assign(new Error(`Pass one valid JSON object, for example '{"limit":5}'.`), { code: 'usage' }); }
@@ -50,7 +53,9 @@ await run('maxq-agent', '<profile> <schema|operation> [JSON object]', (config, c
   let parsed;
   try { parsed = tool.schema.parse(input); }
   catch (error) { throw Object.assign(error, { validFields: Object.keys(tool.schema.shape) }); }
-  return tool.call(parsed);
+  const result = await tool.call(parsed);
+  line = remaining(result, result[UNSEEN]);
+  return result;
 }, undefined, {
   skill: 'maxq-agent [profile] skill',
   profiles: 'maxq-agent profiles',
