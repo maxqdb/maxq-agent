@@ -209,7 +209,7 @@ const replaced = ['stats', 'search', 'query', 'replay', 'model_input'];
 
 // `ask` is what the server offers for askConfig, a read scope with one namespace.
 export function createMcpServer(config, reload, { hosted = false, skills, admit, readsStore, customTools, instrumentServer,
-  ask, askConfig = config, onIndexing } = {}) {
+  ask, askConfig = config, onAnswer } = {}) {
   const tools = customTools ?? operations(config);
   const { version } = JSON.parse(read('../package.json'));
   const server = new McpServer(
@@ -383,10 +383,11 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
               files: !hosted, inside: process.cwd(), signal: ctx.mcpReq.signal,
             });
           });
+          onAnswer?.();
           return { content: [{ type: 'text', text }] };
         } catch (error) {
           if (!error.said) return refusal(tool.name, error);
-          if (error.retryAfter) onIndexing?.(error.retryAfter);
+          onAnswer?.(error.retryAfter);
           return finish(error.message, remaining());
         }
       });
@@ -401,11 +402,14 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
 const START_MS = 3000;
 
 export async function serve(config, reload) {
-  let list = null, server, timer;
+  let list = null, server, timer, asked;
+  // New columns or values matter, higher counts such as "(12 rows)" do not: a new list costs the agent its prompt cache.
+  const shape = list => JSON.stringify(list).replace(/\(\d[\d,]*/g, '(');
   async function refresh(pause = 1000) {
+    asked = Date.now();
     try {
       const next = await listTools(config, true);
-      if (!next || JSON.stringify(next) === JSON.stringify(list)) return;
+      if (!next || shape(next) === shape(list)) return;
       list = next;
       server?.offer(next);
     } catch (error) {
@@ -415,10 +419,14 @@ export async function serve(config, reload) {
   function again(pause) {
     timer ??= setTimeout(() => { timer = undefined; refresh(Math.min(pause * 2, 60_000)); }, pause).unref();
   }
+  function onAnswer(retryAfter) {
+    if (retryAfter) again(retryAfter);
+    else if (Date.now() - asked > CACHE_TTL_MS) refresh();
+  }
   const first = config.mode === 'audit' ? undefined : refresh();
   const skills = await loadBundledSkills();
   serveStdio(async () => {
     await Promise.race([first, sleep(START_MS, undefined, { ref: false })]);
-    return server = createMcpServer(config, reload, { skills, ask: list, onIndexing: again });
+    return server = createMcpServer(config, reload, { skills, ask: list, onAnswer });
   });
 }

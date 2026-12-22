@@ -12,7 +12,7 @@ function parts({ inputSchema: { properties = {}, required = [] } }) {
 
 function help(tool, invoke) {
   const { properties, required, first } = parts(tool);
-  const names = Object.keys(properties);
+  const names = [...new Set([first, ...Object.keys(properties)])].filter(Boolean);
   const signature = names.map(name => {
     const { type } = properties[name];
     const text = name === first ? `<${name}>` : `${flag(name)} <${type === 'array' ? properties[name].items?.type ?? 'value' : type}>`;

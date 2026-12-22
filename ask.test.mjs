@@ -24,7 +24,7 @@ const rows = [
 
 function list(url) {
   const files = url.searchParams.get('files') === 'true';
-  const about = 'Values of ' + url.searchParams.get('prefix') + '.';
+  const about = 'Values of ' + url.searchParams.get('prefix') + ' (1,234 rows).';
   return { instructions: 'How to use the invented tools.', tools: [
     { name: 'paint', description: about + '\n- a list', inputSchema: schema(
       { colour: { ...text, description: 'The colour.' }, layers: { type: 'integer', minimum: 0, description: 'How many.' },
@@ -174,6 +174,10 @@ test('a list that comes late replaces the older tools, which still answer', asyn
   api.on.call = res => refuse(res, 503, 'INDEXING', 'Again.', { retry_after_ms: 50 });
   await call('paint', { colour: 'red' });
   await until(() => api.seen.lists.length > lists);
+  // More rows are no reason to tell it.
+  api.on.list = (res, url) => res.end(JSON.stringify(list(url)).replace('1,234', '99,999'));
+  await call('paint', { colour: 'red' });
+  await until(() => api.seen.lists.length > lists + 1);
   api.on.list = (res, url) => {
     const changed = list(url);
     changed.tools[0].description = 'Newer.';
@@ -290,7 +294,7 @@ test('the CLI builds its commands from the list', async t => {
     const { stdout, stderr, status } = await maxq(api, ...words);
     assert.deepEqual([stdout, status, JSON.parse(stderr).error], ['', 1, 'usage'], words.join(' '));
   }
-  const usage = 'Usage: maxq paint <colour> [--layers <integer>] [--save-to <string>]\n\nValues of sample.\n- a list\n\n' +
+  const usage = 'Usage: maxq paint <colour> [--layers <integer>] [--save-to <string>]\n\nValues of sample (1,234 rows).\n- a list\n\n' +
     '  <colour>  The colour.\n  --layers  How many.\n  --save-to  Some text.\n';
   assert.equal((await maxq(api, 'paint', '--help')).stdout, usage);
   assert.equal((await maxq(api, 'help', 'paint')).stdout, usage);
@@ -344,7 +348,7 @@ test('hosted MCP offers the tools without files, for each key on its own', async
   // An account with one namespace has its tools. With several, no single list is right.
   const account = await connect({ mode: 'account', key: 'b' });
   assert.deepEqual(await names(account), ['paint', 'mix', 'palette', 'usage']);
-  assert.equal((await account.listTools()).tools[0].description, 'Values of only.\n- a list');
+  assert.equal((await account.listTools()).tools[0].description, 'Values of only (1,234 rows).\n- a list');
   await account.callTool({ name: 'palette', arguments: {} });
   assert.equal(api.seen.calls.at(-1).search, '?prefix=only');
   api.on.namespaces = ['x', 'y'];

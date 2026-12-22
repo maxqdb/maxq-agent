@@ -26,10 +26,8 @@ Hosted MCP for a whole account takes a `namespace` on every call. Pass a known o
 - **Why are runs failing?** `{"filter":{"field":["status","eq","Failed"]},"compare":{"field":["status","eq","Succeeded"]},"top_errors":true,"group":"step.failure","limit":5}` ranks error lines seen in at least `error_min_runs` (default 3) runs, with sample run IDs.
 - **Which tasks fail every attempt?** `{"filter":{"cohort":{"by":"dataset","where":{"all":[]},"every":{"field":["status","eq","Failed"]},"min_runs":2}},"group":"dataset","limit":0}`. Use `tag.<key>` if a tag holds the task.
 - **Where did a failing run part from a passing one?** `{"diverge":["<passing_run_id>","<failing_run_id>"],"limit":0}` gives the step to `replay`.
-- **Which runs contain a text?** Pass `"text": "No such file"`. It is literal, case-sensitive and inside one step.
-- **What came after what?** `{"within":[{"all":[A]},{"all":[B]},4]}` matches A followed by B at most 4 steps later.
 
-`count` covers every match, before `limit` and `after_id`. When `missing_text_steps` is high, zero text matches are not evidence of absence.
+`text` finds literal, case-sensitive text inside one step. When `missing_text_steps` is high, zero text matches are not evidence of absence.
 
 ## Fork
 
