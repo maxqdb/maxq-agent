@@ -24,7 +24,7 @@ const rows = [
 
 function list(url) {
   const files = url.searchParams.get('files') === 'true';
-  const about = 'Values of ' + url.searchParams.get('prefix') + ' (1,234 rows).';
+  const about = 'Values of ' + url.searchParams.get('prefix') + ' (1,234 rows, 2026-01-02 to 2026-01-03).';
   return { instructions: 'How to use the invented tools.', tools: [
     { name: 'paint', description: about + '\n- a list', inputSchema: schema(
       { colour: { ...text, description: 'The colour.' }, layers: { type: 'integer', minimum: 0, description: 'How many.' },
@@ -119,6 +119,14 @@ test('tools that write stay, and a variable brings back the others', async t => 
   assert.deepEqual(await all.names(),
     ['paint', 'mix', 'palette', 'stats', 'search', 'query', 'replay', 'model_input', 'fork']);
   assert.equal((await all.call('stats')).structuredContent.run_count, 1);
+  // The server's tool wins over an older one of the same name.
+  api.on.list = (res, url) => {
+    const own = list(url);
+    own.tools[0].name = 'search';
+    res.end(JSON.stringify(own));
+  };
+  assert.match((await (await mcp(t, api)).call('search', { colour: 'red' })).content[0].text, /^search says/);
+  api.on.list = undefined;
   api.env.MAXQ_MODE = 'audit';
   delete api.env.MAXQ_NAMESPACE;
   assert.deepEqual(await (await mcp(t, api)).names(), ['usage', 'audit']);
@@ -134,6 +142,12 @@ test('texts of errors arrive unchanged, others keep their form', async t => {
     const { stdout, stderr, status: exit } = await maxq(api, 'paint', 'rde');
     assert.deepEqual([stdout, stderr, exit], ['', long + '\ntokens remaining: 0\n', 1]);
   }
+  // An answer that breaks off is an error and not an empty text.
+  api.on.call = res => { res.write('half'); setTimeout(() => res.destroy(), 50); };
+  const broken = await call('paint', { colour: 'red' });
+  assert.deepEqual([broken.isError, JSON.parse(broken.content[0].text).error], [true, 'broken_off']);
+  const halved = await maxq(api, 'paint', 'red');
+  assert.deepEqual([halved.stdout, halved.status, JSON.parse(halved.stderr).error], ['', 1, 'broken_off']);
   api.on.call = res => refuse(res, 401, 'UNAUTHENTICATED', 'no');
   const denied = await call('paint', { colour: 'red' });
   assert.deepEqual([denied.isError, JSON.parse(denied.content[0].text).status], [true, 401]);
@@ -156,8 +170,8 @@ test('a server without the tools changes nothing', async t => {
 });
 
 test('a list that comes late replaces the older tools, which still answer', async t => {
-  let ready = false;
-  const api = await stub(t, { list: (res, url) => ready ? res.end(JSON.stringify(list(url)))
+  let ready = false, broken = 0;
+  const api = await stub(t, { list: (res, url) => !broken++ ? res.writeHead(200).write('{') && setTimeout(() => res.destroy(), 20) : ready ? res.end(JSON.stringify(list(url)))
     : refuse(res, 503, 'INDEXING', 'Being prepared: 3 of 9.', { retry_after_ms: 50 }) });
   const { names, changes, call } = await mcp(t, api);
   assert.equal((await names())[0], 'stats');
@@ -175,7 +189,7 @@ test('a list that comes late replaces the older tools, which still answer', asyn
   await call('paint', { colour: 'red' });
   await until(() => api.seen.lists.length > lists);
   // More rows are no reason to tell it.
-  api.on.list = (res, url) => res.end(JSON.stringify(list(url)).replace('1,234', '99,999'));
+  api.on.list = (res, url) => res.end(JSON.stringify(list(url)).replace('1,234', '99,999').replace('01-03', '04-05'));
   await call('paint', { colour: 'red' });
   await until(() => api.seen.lists.length > lists + 1);
   api.on.list = (res, url) => {
@@ -296,7 +310,7 @@ test('the CLI builds its commands from the list', async t => {
   }
   // The other command reports the same mistakes, not an unknown operation.
   assert.equal(JSON.parse((await run(api, 'cli/cli.mjs', 'env', 'paint', '--layers')).stderr).error, 'usage');
-  const usage = 'Usage: maxq paint <colour> [--layers <integer>] [--save-to <string>]\n\nValues of sample (1,234 rows).\n- a list\n\n' +
+  const usage = 'Usage: maxq paint <colour> [--layers <integer>] [--save-to <string>]\n\nValues of sample (1,234 rows, 2026-01-02 to 2026-01-03).\n- a list\n\n' +
     '  <colour>  The colour.\n  --layers  How many.\n  --save-to  Some text.\n';
   assert.equal((await maxq(api, 'paint', '--help')).stdout, usage);
   assert.equal((await maxq(api, 'help', 'paint')).stdout, usage);
@@ -350,7 +364,7 @@ test('hosted MCP offers the tools without files, for each key on its own', async
   // An account with one namespace has its tools. With several, no single list is right.
   const account = await connect({ mode: 'account', key: 'b' });
   assert.deepEqual(await names(account), ['paint', 'mix', 'palette', 'usage']);
-  assert.equal((await account.listTools()).tools[0].description, 'Values of only (1,234 rows).\n- a list');
+  assert.equal((await account.listTools()).tools[0].description, 'Values of only (1,234 rows, 2026-01-02 to 2026-01-03).\n- a list');
   await account.callTool({ name: 'palette', arguments: {} });
   assert.equal(api.seen.calls.at(-1).search, '?prefix=only');
   api.on.namespaces = ['x', 'y'];

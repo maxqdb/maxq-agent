@@ -10,6 +10,13 @@ import { fail, readBody, refused, send } from './operations.mjs';
 // An error whose text goes to the agent as it is.
 const said = (text, fields) => fail(text, { said: true, ...fields });
 
+// An answer is never empty, so an empty one broke off.
+async function whole(response, slot) {
+  const text = await readBody(response, slot);
+  if (!text) throw fail('The connection to MaxQ broke before the whole answer arrived.', { code: 'broken_off', retryable: true });
+  return text;
+}
+
 async function problem(response, slot) {
   const text = await readBody(response, slot);
   try {
@@ -25,12 +32,13 @@ const query = (config, files) => ({ prefix: config.namespace, ...(files ? { file
 // { instructions, tools }, or null when this server does not have them.
 export async function listTools(config, files) {
   // Hosted MCP reads the list outside a tool call, so its size is bounded here.
-  const slot = { limit: 2 ** 19, take: () => true };
+  const slot = { limit: 2 ** 16, take: () => true };
   const response = await send({ ...config, reads: undefined }, 's3/ask', { query: query(config, files), seconds: 30 });
   if (response.status === 404) return null;
   if (!response.ok) throw await problem(response, slot);
+  const text = await whole(response, slot);
   try {
-    const list = JSON.parse(await readBody(response, slot));
+    const list = JSON.parse(text);
     return list.tools.length ? list : null;
   } catch { return null; }
 }
@@ -46,7 +54,7 @@ export async function callTool(config, tool, args, { files, inside, signal } = {
   }
   const response = await send(config, path, options);
   if (!response.ok) throw await problem(response, config.reads?.());
-  return readBody(response, config.reads?.());
+  return whole(response, config.reads?.());
 }
 
 const written = new Set();

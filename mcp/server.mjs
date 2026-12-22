@@ -308,9 +308,10 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
   const shown = ({ title, description, write }) => ({
     title, description: (config.namespace ? `[ns:${config.namespace}] ` : '') + description, annotations: annotations(write),
   });
+  const older = {}, asked = new Set();
   for (const [name, tool] of Object.entries(tools)) {
     const validFields = Object.keys(tool.schema.shape);
-    server.registerTool(name, { ...shown(tool), inputSchema: tool.schema }, async (args, ctx) => {
+    older[name] = server.registerTool(name, { ...shown(tool), inputSchema: tool.schema }, async (args, ctx) => {
       try {
         return await admitted(async () => {
           const input = tool.schema.parse(args ?? {});
@@ -361,7 +362,6 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       }
     });
   }
-  const asked = new Set();
   // Lists the server's tools exactly as it describes them. Replaced tools leave the list but still answer, for a client
   // that does not ask for the new one.
   server.offer = next => {
@@ -373,8 +373,9 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       ...Object.entries(schemas(kept)).map(([name, { input }]) => ({ name, ...shown(kept[name]), inputSchema: input })),
     ] }));
     for (const tool of next.tools) {
-      if (asked.has(tool.name) || tools[tool.name]) continue;
+      if (asked.has(tool.name)) continue;
       asked.add(tool.name);
+      older[tool.name]?.remove();
       server.registerTool(tool.name, { inputSchema: unchecked(tool.inputSchema) }, async (args, ctx) => {
         try {
           const text = await admitted(() => {
@@ -403,8 +404,8 @@ const START_MS = 3000;
 
 export async function serve(config, reload) {
   let list = null, server, timer, asked;
-  // New columns or values matter, higher counts such as "(12 rows)" do not: a new list costs the agent its prompt cache.
-  const shape = list => JSON.stringify(list).replace(/\(\d[\d,]*/g, '(');
+  // New columns or values matter, other counts and times do not: a new list costs the agent its prompt cache.
+  const shape = list => JSON.stringify(list).replace(/[\d,]+/g, '');
   async function refresh(pause = 1000) {
     asked = Date.now();
     try {
