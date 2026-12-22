@@ -399,8 +399,8 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
   return server;
 }
 
-// How long the start waits for the server's tools. They are still taken over when they come later.
-const START_MS = 3000;
+// How long the start waits for the server's tools. Later ones are still taken over, but instructions cannot change then.
+const START_MS = 5000;
 
 export async function serve(config, reload) {
   let list = null, server, timer, asked;
