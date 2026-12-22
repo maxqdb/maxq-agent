@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createHosted } from './hosted/server.mjs';
@@ -67,7 +68,7 @@ async function stubApi(t) {
   return { url: 'http://127.0.0.1:' + server.address().port, routes };
 }
 
-async function hostedServer(t, { clock } = {}) {
+async function hostedServer(t, { clock, posthogToken, posthogHost } = {}) {
   const api = await stubApi(t);
   const dir = mkdtempSync(join(tmpdir(), 'mqh-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -75,18 +76,29 @@ async function hostedServer(t, { clock } = {}) {
   const origin = 'http://127.0.0.1:' + port;
   const socket = join(dir, 'c.sock');
   const database = join(dir, 'grants.sqlite');
-  const options = { origin, dashboard: 'https://app.example.invalid', api: api.url, database,
-    encryptionKey: randomBytes(32), ...(clock ? { clock } : {}) };
+  const options = {
+    origin,
+    dashboard: 'https://app.example.invalid',
+    api: api.url,
+    database,
+    encryptionKey: randomBytes(32),
+    ...(clock ? { clock } : {}),
+    ...(posthogToken ? { posthogToken } : {}),
+    ...(posthogHost ? { posthogHost } : {}),
+  };
   let running;
   async function start() {
     const hosted = createHosted(options);
     const http = hosted.app.listen(port, '127.0.0.1');
     const bridge = hosted.bridge.listen(socket);
     await Promise.all([once(http, 'listening'), once(bridge, 'listening')]);
+    let closed = false;
     running = async () => {
+      if (closed) return;
+      closed = true;
       http.closeAllConnections();
       await Promise.all([http, bridge].map(s => new Promise(resolve => s.close(resolve))));
-      hosted.close();
+      await hosted.close();
     };
   }
   async function restart() {
@@ -160,7 +172,7 @@ async function hostedServer(t, { clock } = {}) {
   }
   const rows = (table, where = '1', ...values) =>
     db(d => d.prepare('SELECT COUNT(*) n FROM ' + table + ' WHERE ' + where).get(...values).n);
-  return { api, origin, register, authorize, token, consent, allow, exchange, handleOf, connect, mcp, db, rows, restart };
+  return { api, origin, register, authorize, token, consent, allow, exchange, handleOf, connect, mcp, db, rows, restart, stop: () => running() };
 }
 
 const toolError = result => {
@@ -373,4 +385,42 @@ test('tool calls cannot fan out or buffer unbounded data', async t => {
   // Every slot and byte is released afterwards.
   h.api.routes['/v1/s3/record'] = (req, res) => res.end(three);
   assert.equal((await client.callTool({ name: 'replay', arguments: { run: '7', step: 0 } })).structuredContent.step.step_idx, 0);
+});
+
+test('PostHog MCP analytics emits $mcp_tool_call without leaking trajectory payloads', async t => {
+  const batches = [];
+  const posthogSink = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const body = req.headers['content-encoding'] === 'gzip' ? gunzipSync(raw) : raw;
+      const text = body.toString('utf8');
+      if (text) batches.push(JSON.parse(text));
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ status: 1 }));
+    });
+  }).listen(0, '127.0.0.1');
+  await once(posthogSink, 'listening');
+  t.after(() => { posthogSink.closeAllConnections(); posthogSink.close(); });
+  const posthogHost = 'http://127.0.0.1:' + posthogSink.address().port;
+
+  const h = await hostedServer(t, { posthogToken: 'phc_test_local_token', posthogHost });
+  const session = await h.connect('192.0.2.99');
+  const client = await h.mcp('192.0.2.99', session.access_token);
+  const res = await client.callTool({ name: 'stats', arguments: {} });
+  assert.equal(res.structuredContent.run_count, 1);
+
+  // Flush queued PostHog events via clean server shutdown.
+  await h.stop();
+
+  const events = batches.flatMap(b => Array.isArray(b.batch) ? b.batch : []);
+  const toolCall = events.find(e => e.event === '$mcp_tool_call' && e.properties?.$mcp_tool_name === 'stats');
+  assert.ok(toolCall, `expected $mcp_tool_call for stats, got: ${JSON.stringify(events.map(e => e.event))}`);
+  assert.equal(toolCall.properties.$lib, 'posthog-node-mcp');
+  assert.equal(toolCall.properties.$mcp_is_error, false);
+  assert.match(toolCall.distinct_id, /^grant:/);
+  assert.equal('$mcp_parameters' in toolCall.properties, false);
+  assert.equal('$mcp_response' in toolCall.properties, false);
+  assert.equal('$mcp_error_message' in toolCall.properties, false);
 });
