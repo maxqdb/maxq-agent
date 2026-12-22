@@ -424,3 +424,387 @@ test('PostHog MCP analytics emits $mcp_tool_call without leaking trajectory payl
   assert.equal('$mcp_response' in toolCall.properties, false);
   assert.equal('$mcp_error_message' in toolCall.properties, false);
 });
+
+test('AX upgrades: top_errors ranking, bounded groups, diverge, cohort/predicate normalization, and failure-first replay', async t => {
+  const h = await hostedServer(t);
+  const capturedQueries = [];
+  h.api.routes['/v1/s3/query'] = (req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      capturedQueries.push(body.query);
+      const q = body.query;
+      // Divergence query
+      if (Array.isArray(q.diverge)) {
+        return res.end(JSON.stringify({
+          count: 2, other_count: null, groups: [], context: [], divergence: 14,
+          missing_text_steps: 0, scores: [], run_ids: [],
+        }));
+      }
+      // High-cardinality grouping (2,000 groups -> would exceed 64 KB raw)
+      if (q.group === 'tag.task') {
+        const groups = Array.from({ length: 2000 }, (_, i) => ({
+          key: 'task_' + String(i).padStart(4, '0'),
+          stats: { runs: i === 1337 ? 42 : (i % 10) + 1, scored: 1, reward_sum: 0, steps: 10, tokens: 500 },
+          mean_reward: 0,
+          other: { runs: q.compare ? (i === 1337 ? 1 : 5) : 0, scored: 0, reward_sum: 0, steps: 0, tokens: 0 },
+        }));
+        return res.end(JSON.stringify({
+          count: 1000, other_count: q.compare ? 1000 : null, groups, context: [],
+          divergence: null, missing_text_steps: 0, scores: [], run_ids: [],
+        }));
+      }
+      // top_errors primary (Failed) vs baseline (Succeeded)
+      if (q.context && q.filter?.field?.[2] === 'Failed') {
+        const context = Array.from({ length: 10 }, (_, i) => ({
+          id: String(100 + i),
+          reward: 0,
+          excerpts: [{
+            step: 9,
+            text: i < 7
+              ? `2026-12-21T12:00:0${i}Z ERROR: Could not resolve host: registry.npmjs.org (req 550e8400-e29b-41d4-a716-44665544000${i})\nwarning: retrying`
+              : `AssertionError: expected 200 got 500 at /tmp/run-${i}/test.py:42:1`,
+            truncated: false,
+          }],
+        }));
+        return res.end(JSON.stringify({
+          count: 70, other_count: null, groups: [], context, divergence: null,
+          missing_text_steps: 0, scores: [], run_ids: context.map(c => c.id),
+        }));
+      }
+      if (q.context && q.filter?.field?.[2] === 'Succeeded') {
+        const context = Array.from({ length: 10 }, (_, i) => ({
+          id: String(200 + i),
+          reward: 1,
+          excerpts: [{
+            step: 5,
+            text: 'warning: retrying\nAll tests passed successfully',
+            truncated: false,
+          }],
+        }));
+        return res.end(JSON.stringify({
+          count: 100, other_count: null, groups: [], context, divergence: null,
+          missing_text_steps: 0, scores: [], run_ids: context.map(c => c.id),
+        }));
+      }
+      // Unknown bare field -> zero matches
+      return res.end(JSON.stringify({
+        count: 0, other_count: null, groups: [], context: [], divergence: null,
+        missing_text_steps: 0, scores: [], run_ids: [],
+      }));
+    });
+  };
+  h.api.routes['/v1/s3/record/search'] = (req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      assert.equal(body.status, 'Failed');
+      res.end(JSON.stringify({ hits: [] }));
+    });
+  };
+  // 250-step run where step 230 is the actual failure (past old 200-step cap & 16 KB front-to-back budget)
+  h.api.routes['/v1/s3/record'] = (req, res) => {
+    const steps = Array.from({ length: 250 }, (_, i) => ({
+      role: i === 230 ? 'ToolResult' : 'Assistant',
+      tokens: [...Buffer.from(i === 230
+        ? 'FATAL: Could not resolve host: registry.npmjs.org (exit code 6)'
+        : `Step ${i} routine log output ` + 'x'.repeat(180))],
+      timestamp_ns: i + 1,
+      latency_us: 100,
+      reward: i === 249 ? 0 : null,
+      tool_calls: i === 230 ? [{ name: 'bash', exit_code: 6, is_error: true }] : [],
+      attributes: {},
+      loss_mask: null,
+      logprobs: null,
+    }));
+    const run = {
+      run_id: '250', model_id: 'policy', status: 'Failed', step_count: 250, total_tokens: 50000,
+      tokenizer: { name: 'utf8-bytes', vocab_size: 256, chat_template_hash: null, tokenizer_hash: 'ab' },
+    };
+    res.end(JSON.stringify({ run, atif: null, steps }));
+  };
+
+  const session = await h.connect('192.0.2.101');
+  const client = await h.mcp('192.0.2.101', session.access_token);
+
+  // 1. top_errors ranks differential error lines in one call + normalizes object field form & lowercase status
+  const errRes = await client.callTool({
+    name: 'query',
+    arguments: {
+      filter: { field: 'status', op: 'eq', value: 'failed' },
+      compare: { field: ['status', 'eq', 'succeeded'] },
+      top_errors: true,
+      limit: 3,
+    },
+  });
+  assert.equal(errRes.isError, undefined);
+  assert.equal(errRes.structuredContent.top_errors[0].filter_runs, 7);
+  assert.equal(errRes.structuredContent.top_errors[0].compare_runs, 0);
+  assert.equal(errRes.structuredContent.top_errors[0].lift, 0.7);
+  assert.match(errRes.structuredContent.top_errors[0].signature, /Could not resolve host: registry\.npmjs\.org/);
+  assert.equal(errRes.structuredContent.run_ids.length, 3);
+  assert.deepEqual(capturedQueries[0].filter, { field: ['status', 'eq', 'Failed'] });
+
+  // 2. High-cardinality grouping (2,000 groups) stays well under 64 KB, strips empty other, sorts top-K
+  const grpRes = await client.callTool({
+    name: 'query',
+    arguments: { group: 'tag.task', limit: 0, group_limit: 25 },
+  });
+  assert.equal(grpRes.isError, undefined);
+  assert.equal(grpRes.structuredContent.total_groups, 2000);
+  assert.equal(grpRes.structuredContent.returned_groups, 25);
+  assert.equal(grpRes.structuredContent.groups_truncated, true);
+  assert.equal(grpRes.structuredContent.groups[0].key, 'task_1337');
+  assert.equal('other' in grpRes.structuredContent.groups[0], false);
+
+  // 3. diverge passes through divergence step index
+  const divRes = await client.callTool({
+    name: 'query',
+    arguments: { diverge: ['100', '200'], limit: 0 },
+  });
+  assert.equal(divRes.isError, undefined);
+  assert.equal(divRes.structuredContent.divergence, 14);
+
+  // 4. Unknown bare field on count=0 returns tag.<key> hint + lowercase search status works
+  const hintRes = await client.callTool({
+    name: 'query',
+    arguments: { filter: { field: ['task', 'eq', 'foo'] }, limit: 0 },
+  });
+  assert.match(hintRes.structuredContent.hint, /tag\.<key>/);
+  const searchRes = await client.callTool({ name: 'search', arguments: { status: 'failed' } });
+  assert.equal(searchRes.isError, undefined);
+
+  // 5. replay outline keeps step 230 (past 200) and gives it a full failure preview; failed_only returns only failed + final
+  const outline = await client.callTool({ name: 'replay', arguments: { run: '250' } });
+  assert.equal(outline.isError, undefined);
+  const failedEntry = outline.structuredContent.steps.find(s => s.step_idx === 230);
+  assert.ok(failedEntry, 'expected step 230 in 250-step outline');
+  assert.equal(failedEntry.failed, true);
+  assert.match(failedEntry.preview, /Could not resolve host/);
+  const failedOnly = await client.callTool({ name: 'replay', arguments: { run: '250', failed_only: true } });
+  assert.deepEqual(failedOnly.structuredContent.steps.map(s => s.step_idx), [230, 249]);
+});
+
+test('AX dogfood regressions: hosted resource read, ToolResult pairing, high-failure replay cap, sanitization, mean_reward null sort, schema portability', async t => {
+  const h = await hostedServer(t);
+  const seenQueries = [];
+  h.api.routes['/v1/s3/query'] = (req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const { query: q } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      seenQueries.push(q);
+      if (q.group === 'tag.reward_test') {
+        return res.end(JSON.stringify({
+          count: 4, other_count: null, context: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: [],
+          groups: [
+            { key: '\x1b[31mnull_a\u202E\x1b[0m', stats: { runs: 5, scored: 0, reward_sum: 0, steps: 5, tokens: 10 }, mean_reward: null, other: { runs: 0 } },
+            { key: 'neg', stats: { runs: 2, scored: 2, reward_sum: -3, steps: 2, tokens: 10 }, mean_reward: -1.5, other: { runs: 0 } },
+            { key: 'null_b', stats: { runs: 1, scored: 0, reward_sum: 0, steps: 1, tokens: 10 }, mean_reward: null, other: { runs: 0 } },
+            { key: 'pos', stats: { runs: 3, scored: 3, reward_sum: 6, steps: 3, tokens: 10 }, mean_reward: 2.0, other: { runs: 0 } },
+          ],
+        }));
+      }
+      if (q.context && q.filter?.field?.[2] === 'Failed') {
+        return res.end(JSON.stringify({
+          count: 4, other_count: null, groups: [], divergence: null, missing_text_steps: 0,
+          scores: Array.from({ length: 4 }, (_, i) => 1 - i * 0.1),
+          run_ids: ['1', '2', '3', '4'],
+          context: [
+            { id: '1', reward: 0, excerpts: [{ step: 3, text: '14:23:05 \x1b[31mERROR: /testbed/run_1/install.py failed: ECONNREFUSED 127.0.0.1:8421\x1b[0m', truncated: false }] },
+            { id: '2', reward: 0, excerpts: [{ step: 3, text: '14:23:09 \u202EERROR: /testbed/run_2/install.py failed: ECONNREFUSED 127.0.0.1:9100', truncated: false }] },
+            { id: '3', reward: 0, excerpts: [{ step: 3, text: '{"prefix":"' + 'a'.repeat(150) + '","error":"PermissionDenied"}', truncated: false }] },
+            { id: '4', reward: 0, excerpts: [{ step: 3, text: '{"prefix":"' + 'a'.repeat(150) + '","error":"DiskFull"}', truncated: false }] },
+          ],
+        }));
+      }
+      if (q.context && q.filter?.not) {
+        return res.end(JSON.stringify({
+          count: 4, other_count: null, groups: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: ['5'],
+          context: [{ id: '5', reward: 1, excerpts: [{ step: 1, text: '0 failed, 14 passed in 404ms', truncated: false }] }],
+        }));
+      }
+      return res.end(JSON.stringify({
+        count: 0, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: [],
+      }));
+    });
+  };
+  h.api.routes['/v1/s3/record'] = (req, res) => {
+    const id = new URL(req.url, 'http://api').searchParams.get('run_id');
+    if (id === '500') {
+      // 500 steps: even steps 0..496 are failed Assistant calls, odd steps are ToolResults, 499 is final Assistant
+      const steps = Array.from({ length: 500 }, (_, i) => ({
+        role: i === 499 ? 'Assistant' : (i % 2 === 0 ? 'Assistant' : 'ToolResult'),
+        tokens: [...Buffer.from(i === 499 ? 'FINAL OUTCOME: aborted due to offline env' : `step ${i} ${i % 2 === 1 ? 'STDERR: broken pipe' : 'call bash'}`)],
+        timestamp_ns: i + 1, latency_us: 10, reward: i === 499 ? 0 : null,
+        tool_calls: i < 498 && i % 2 === 0 ? [{ name: 'bash', exit_code: 1 }] : [],
+        attributes: {}, loss_mask: null, logprobs: null,
+      }));
+      return res.end(JSON.stringify({
+        run: { run_id: '500', model_id: 'm', status: 'Failed', step_count: 500, total_tokens: 1000, tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: 'ab' } },
+        atif: null, steps,
+      }));
+    }
+    if (id === '260') {
+      // Assistant step 210 has failed tool_calls; ToolResult step 211 has actual stderr
+      const steps = Array.from({ length: 260 }, (_, i) => ({
+        role: i === 211 ? 'ToolResult' : 'Assistant',
+        tokens: [...Buffer.from(i === 211 ? 'ERR_NETWORK: could not resolve registry.npmjs.org' : `step ${i} ok`)],
+        timestamp_ns: i + 1, latency_us: 10, reward: i === 259 ? 0 : null,
+        tool_calls: i === 210 ? [{ name: 'bash', exit_code: 6 }] : [],
+        attributes: {}, loss_mask: null, logprobs: null,
+      }));
+      return res.end(JSON.stringify({
+        run: { run_id: '260', model_id: 'm', status: 'Failed', step_count: 260, total_tokens: 1000, tokenizer: { name: 'utf8-bytes', vocab_size: 256, tokenizer_hash: 'ab' } },
+        atif: null, steps,
+      }));
+    }
+    // BPE ATIF run (non-utf8 tokenizer) with text in data.atif
+    const atif = JSON.stringify({
+      session_id: 's1',
+      steps: [
+        { step_id: 1, source: 'user', message: 'Fix build' },
+        { step_id: 2, source: 'agent', message: 'Running tests', observation: { results: [{ content: 'ATIF STDERR: missing libssl' }] } },
+      ],
+    });
+    return res.end(JSON.stringify({
+      run: { run_id: id, model_id: 'm', status: 'Failed', step_count: 2, total_tokens: 10, tokenizer: { name: 'cl100k_base', vocab_size: 100000, tokenizer_hash: 'ab' } },
+      atif,
+      steps: [
+        { role: 'User', tokens: [1, 2], timestamp_ns: 1, latency_us: 1, reward: null, tool_calls: [], attributes: { atif_step_id: 1 }, loss_mask: null, logprobs: null },
+        { role: 'Assistant', tokens: [3, 4], timestamp_ns: 2, latency_us: 1, reward: 0, tool_calls: [{ name: 'bash', exit_code: 1 }], attributes: { atif_step_id: 2 }, loss_mask: null, logprobs: null },
+      ],
+    }));
+  };
+
+  const session = await h.connect('192.0.2.105');
+  const client = await h.mcp('192.0.2.105', session.access_token);
+
+  // 1. Hosted maxq://runs/{run} resource read works (previously threw outside hostedReads)
+  const resRead = await client.readResource({ uri: 'maxq://runs/260' });
+  const resOutline = JSON.parse(resRead.contents[0].text);
+  assert.equal(resOutline.run.run_id, '260');
+
+  // 2. Assistant -> ToolResult pairing keeps step 211 in both default outline and failed_only=true
+  assert.ok(resOutline.steps.some(s => s.step_idx === 211 && /ERR_NETWORK/.test(s.preview)));
+  const fo260 = await client.callTool({ name: 'replay', arguments: { run: '260', failed_only: true } });
+  assert.deepEqual(fo260.structuredContent.steps.map(s => s.step_idx), [210, 211, 259]);
+  assert.match(fo260.structuredContent.steps[1].preview, /ERR_NETWORK/);
+
+  // 3. 500-step high-failure run keeps final step 499 + preview, and failed_only=true caps <= 200 without blowing 64 KB
+  const out500 = await client.callTool({ name: 'replay', arguments: { run: '500' } });
+  assert.equal(out500.isError, undefined);
+  assert.equal(out500.structuredContent.steps.at(-1).step_idx, 499);
+  assert.match(out500.structuredContent.steps.at(-1).preview, /FINAL OUTCOME/);
+  const fo500 = await client.callTool({ name: 'replay', arguments: { run: '500', failed_only: true } });
+  assert.equal(fo500.isError, undefined);
+  assert.ok(fo500.structuredContent.steps.length <= 200);
+  assert.equal(fo500.structuredContent.steps_truncated, true);
+  assert.equal(fo500.structuredContent.steps.at(-1).step_idx, 499);
+
+  // 4. BPE ATIF run gets fallback previews in replay outline
+  const atifOut = await client.callTool({ name: 'replay', arguments: { run: '300001' } });
+  assert.match(atifOut.structuredContent.steps[1].preview, /ATIF STDERR: missing libssl/);
+
+  // 5. groups[].key sanitized + mean_reward null sorts LAST + divergence omitted when null
+  const rwd = await client.callTool({ name: 'query', arguments: { group: 'tag.reward_test', group_order: 'mean_reward', limit: 0 } });
+  assert.deepEqual(rwd.structuredContent.groups.map(g => g.key), ['neg', 'pos', 'null_a', 'null_b']);
+  assert.equal('divergence' in rwd.structuredContent, false);
+
+  // 6. top_errors merges bidi/ANSI + /testbed/ + :port + HH:MM:SS, keeps distinct long-line tails, slices scores + context
+  const te = await client.callTool({
+    name: 'query',
+    arguments: { filter: { field: ['status', 'eq', 'failed'] }, top_errors: true, limit: 2, context: 20 },
+  });
+  assert.equal(te.isError, undefined);
+  assert.equal(te.structuredContent.scores.length, 2);
+  assert.equal(te.structuredContent.context.length, 2);
+  assert.ok(te.structuredContent.context[0].excerpts[0].text.length <= 20);
+  assert.equal(te.structuredContent.top_errors[0].filter_runs, 2);
+  assert.ok(te.structuredContent.top_errors.some(e => e.signature.includes('PermissionDenied')));
+  assert.ok(te.structuredContent.top_errors.some(e => e.signature.includes('DiskFull')));
+
+  // 7. Prototype-safe STATUS_CANON + smart step-field-at-run-level hint + step.* in filter hint
+  await client.callTool({ name: 'query', arguments: { filter: { field: ['status', 'eq', 'constructor'] }, limit: 0 } });
+  assert.deepEqual(seenQueries.at(-1).filter, { field: ['status', 'eq', 'constructor'] });
+  const stepHint = await client.callTool({ name: 'query', arguments: { filter: { field: ['failed_tool', 'eq', 'bash'] }, limit: 0 } });
+  assert.match(stepHint.structuredContent.hint, /step field/);
+  const prefHint = await client.callTool({ name: 'query', arguments: { filter: { field: ['step.failure', 'eq', 'bash'] }, limit: 0 } });
+  assert.match(prefHint.structuredContent.hint, /only for group/);
+
+  // 8. Cross-provider JSON Schema check (zero propertyNames, const, prefixItems)
+  const { tools } = await client.listTools();
+  const schemaJson = JSON.stringify(tools.map(x => x.inputSchema));
+  assert.equal(schemaJson.includes('"propertyNames"'), false);
+  assert.equal(schemaJson.includes('"const"'), false);
+  assert.equal(schemaJson.includes('"prefixItems"'), false);
+
+  // 9. Hosted 401 rewrites both message and hint
+  h.api.routes['/v1/namespaces/ns/stats'] = (req, res) => { res.statusCode = 401; res.end('{}'); };
+  const unauth = toolError(await client.callTool({ name: 'stats', arguments: {} }));
+  assert.match(unauth.message, /OAuth/);
+  assert.match(unauth.hint, /OAuth/);
+  assert.equal(/MAXQ_API_KEY|PROFILE renew/.test(unauth.hint), false);
+
+  // 10. Opus AX findings: empty step.failure hint, lowercase text hint, after_id paging, group_min_runs/offset,
+  //     replay start_step/end_step, chat-attribute previews & deduplicating maxq.chat.message
+  h.api.routes['/v1/s3/query'] = (req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const { query: q } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (q.group === 'step.failure') {
+        return res.end(JSON.stringify({ count: 520, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: [] }));
+      }
+      if (q.group === 'dataset') {
+        return res.end(JSON.stringify({
+          count: 10, other_count: null, context: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: [],
+          groups: [
+            { key: 'a', stats: { runs: 6, scored: 0, reward_sum: 0, steps: 6, tokens: 60 }, mean_reward: null, other: { runs: 0 } },
+            { key: 'b', stats: { runs: 3, scored: 0, reward_sum: 0, steps: 3, tokens: 30 }, mean_reward: null, other: { runs: 0 } },
+            { key: 'c', stats: { runs: 1, scored: 0, reward_sum: 0, steps: 1, tokens: 10 }, mean_reward: null, other: { runs: 0 } },
+          ],
+        }));
+      }
+      if (q.filter?.step?.all?.[0]?.text === 'could not resolve host') {
+        return res.end(JSON.stringify({ count: 0, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: [] }));
+      }
+      return res.end(JSON.stringify({ count: 150, other_count: null, groups: [], context: [], divergence: null, missing_text_steps: 0, scores: [], run_ids: ['10', '20'] }));
+    });
+  };
+  const emptyFail = await client.callTool({ name: 'query', arguments: { group: 'step.failure', limit: 0 } });
+  assert.match(emptyFail.structuredContent.hint, /top_errors=true/);
+  const lowerTxt = await client.callTool({ name: 'query', arguments: { text: 'could not resolve host', limit: 0 } });
+  assert.match(lowerTxt.structuredContent.hint, /case-sensitive/);
+  const paged = await client.callTool({ name: 'query', arguments: { limit: 2, after_id: '5' } });
+  assert.equal(paged.structuredContent.next_after_id, '20');
+  const grpPaged = await client.callTool({ name: 'query', arguments: { group: 'dataset', group_min_runs: 2, group_limit: 1, group_offset: 0, limit: 0 } });
+  assert.equal(grpPaged.structuredContent.total_groups, 2);
+  assert.equal(grpPaged.structuredContent.groups[0].key, 'a');
+  assert.equal('scored' in grpPaged.structuredContent.groups[0].stats, false);
+  assert.equal('mean_reward' in grpPaged.structuredContent.groups[0], false);
+  assert.equal(grpPaged.structuredContent.next_group_offset, 1);
+
+  h.api.routes['/v1/s3/record'] = (req, res) => {
+    const steps = Array.from({ length: 10 }, (_, i) => ({
+      role: 'Assistant',
+      tokens: [100 + i, 200 + i],
+      timestamp_ns: i + 1, latency_us: 1, reward: null, tool_calls: [],
+      attributes: { 'maxq.chat.message': JSON.stringify({ role: 'assistant', content: `chat message ${i}` }), extra: 'ok' },
+      loss_mask: null, logprobs: null,
+    }));
+    res.end(JSON.stringify({
+      run: { run_id: '777', model_id: 'm', status: 'Succeeded', step_count: 10, total_tokens: 20, tokenizer: { name: 'cl100k_base', vocab_size: 100000, tokenizer_hash: 'ab' } },
+      atif: null, steps,
+    }));
+  };
+  const ranged = await client.callTool({ name: 'replay', arguments: { run: '777', start_step: 4, end_step: 6 } });
+  assert.deepEqual(ranged.structuredContent.steps.map(s => s.step_idx), [4, 5, 6]);
+  assert.equal(ranged.structuredContent.steps[0].preview, 'chat message 4');
+  const singleStep = await client.callTool({ name: 'replay', arguments: { run: '777', step: 4 } });
+  assert.equal(singleStep.structuredContent.step.text, 'chat message 4');
+  assert.equal('maxq.chat.message' in singleStep.structuredContent.step.attributes, false);
+  assert.equal(singleStep.structuredContent.step.attributes.extra, 'ok');
+});

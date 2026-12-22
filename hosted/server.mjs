@@ -11,7 +11,7 @@ import {
   requireBearerAuth,
 } from '@modelcontextprotocol/server';
 import { PostHog, instrument, withMcpSessionHeader } from '@posthog/mcp';
-import { createHostedMcpHandler } from '../mcp/server.mjs';
+import { createHostedMcpHandler } from './mcp.mjs';
 import { createProvider, scope } from './grants.mjs';
 
 const DEFAULT_POSTHOG_HOST = 'https://us.i.posthog.com';
