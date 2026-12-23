@@ -203,6 +203,10 @@ test('a server that refuses for ever gets few requests, and the error says what 
   const { requests } = server;
   await sleep(1500);
   assert.equal(server.requests, requests);
+  // It asks less and less often.
+  server.requests = 0;
+  assert.equal((await (await direct(server, 3))('replay', { run: '0' })).error, 'busy');
+  assert.ok(server.requests >= 3 && server.requests <= 8, String(server.requests));
 });
 
 test('a wait that is longer than the time left is told at once', async t => {
@@ -233,7 +237,7 @@ test('reads are sent again after 503, but not for long when it names no time', a
   // A server that prepares its index says how far it is. The agent should read that now.
   server.requests = 0;
   server.refuse = () => ({ status: 503, body: { code: 'INDEXING', message: '3 of 9 are ready.', retry_after_ms: 1000 } });
-  const indexing = await replay(1);
+  const indexing = await (await agent(t, server)).replay(1);
   assert.deepEqual([indexing.error, indexing.detail, server.requests], ['indexing', '3 of 9 are ready.', 1]);
 });
 

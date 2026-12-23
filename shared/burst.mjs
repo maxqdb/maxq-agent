@@ -74,16 +74,17 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
   const call = thisCall(), { signal, write } = call;
   const key = init.headers.authorization;
   const line = lines.get(key) ?? { limit: Infinity, active: 0, waiting: [], probe: 0, pause: 100, down: 0 };
-  lines.set(key, line);
   let placed, probing, from = 0, down = 0;
   const leave = () => {
-    if (!placed) return;
-    placed = false;
-    line.active--;
-    move(line);
+    if (placed) {
+      placed = false;
+      line.active--;
+      move(line);
+    }
     if (!line.active && !line.waiting.length && lines.size > 1) lines.delete(key);
   };
   const enter = async () => {
+    lines.set(key, line);
     call.refusal = line.refusal;
     const turn = standIn(line.waiting, { from });
     move(line);

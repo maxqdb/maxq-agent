@@ -477,7 +477,7 @@ test('hosted calls that read much data at once wait for each other', async t => 
 });
 
 test('calls that the API refuses leave their hosted slots to others', async t => {
-  const h = await hostedServer(t, { limits: { calls: 2, waitingPerGrant: 5 } });
+  const h = await hostedServer(t, { limits: { calls: 2, callsPerGrant: 1, waitingPerGrant: 4 } });
   const one = await h.mcp('192.0.2.80', (await h.connect('192.0.2.80')).access_token);
   const other = await h.mcp('192.0.2.81', (await h.connect('192.0.2.81')).access_token);
   let refuse = true, refused = 0;
