@@ -450,6 +450,10 @@ test('an empty answer beside a failed one is an error', async t => {
     assert.match(next, /^Only the recorded runs answered, and none matches\./);
   }
   assert.equal((await cli('query', failed)).error, 'oops');
+  failures.set('s3/query imported', { status: 403, body: { code: 'ACCESS_DENIED', message: 'no' } });
+  const denied = read(await raw('query', failed));
+  assert.deepEqual([denied.retryable, denied.next],
+    [false, 'Only the recorded runs answered, and none matches. Check the key role and corpus in the dashboard.']);
   assert.equal(read(await raw('query')).recorded.count, 3);
 });
 

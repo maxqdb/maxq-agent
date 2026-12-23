@@ -578,7 +578,7 @@ const everywhere = (config, ask) => async args => {
     }
     // An empty answer beside a failed one would look like the answer.
     if (failed && !found) throw Object.assign(failed, {
-      next: `Only the ${out.recorded.error ? 'imported' : 'recorded'} runs answered, and none matches. ${failed.next ?? 'Repeat the call.'}`,
+      next: `Only the ${out.recorded.error ? 'imported' : 'recorded'} runs answered, and none matches. ${failed.next ?? failed.message}`,
     });
     if (names[0] === 'recorded' && !both && !out.imported) {
       if (unsure && found) out.recorded.note = [out.recorded.note, 'Imported runs were not checked: ' + unsure].filter(Boolean).join(' ');
