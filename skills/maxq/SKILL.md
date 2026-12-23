@@ -67,4 +67,8 @@ Record rollouts and export training batches with the MaxQ Python SDK and a separ
 
 ## Imported runs
 
-A namespace holds recorded runs, imported runs (a history loaded with the SDK), or both; `stats` counts them together. `search` and `query` answer for imported runs under `imported`, next to `recorded` if there are both. Report the two separately, and page one with `history: true` (imported) or `false` (recorded). `replay` marks an imported run with `imported: true`.
+A namespace holds recorded runs, imported runs (a history loaded with the SDK), or both; `stats` counts them together. `search` and `query` answer for imported runs under `imported`, next to `recorded` if there are both. Report the two separately. If one of them has an `error` instead of an answer, say that it is missing.
+
+`history: true` asks only for imported runs and `false` only for recorded ones. Pass it to page one kind, to save a request, or if `search` is slow: with filters it reads every imported run each time, where `query` uses an index.
+
+`replay` and `model_input` open the recorded run or, if there is none with that ID, the imported one, marked `imported: true`. Pass `history: true` for an ID from `imported`.

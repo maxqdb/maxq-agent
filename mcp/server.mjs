@@ -71,7 +71,7 @@ function compactStats(data) {
 
 function compact(name, data) {
   if (name === 'stats') return compactStats(data);
-  if (data.imported?.[UNSEEN]) return Object.fromEntries(Object.entries(data)
+  if (data[UNSEEN]?.parts) return Object.fromEntries(Object.entries(data)
     .map(([part, value]) => [part, value[UNSEEN] ? compact(name, value) : value]));
   if (name === 'search') return { ...data, hits: data.hits.map(hit => ({ ...runSummary(hit), score: hit.score })) };
   if (name === 'query') {
@@ -343,7 +343,13 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
         }
         const raw = await (slot && readsStore ? readsStore.run(slot, () => tool.call(input)) : tool.call(input));
         const { [UNSEEN]: _, ...result } = compact(name, raw);
-        const text = JSON.stringify(result);
+        let unseen = raw[UNSEEN], text = JSON.stringify(result);
+        // A page of recorded runs that fits alone is not refused because of the imported ones.
+        if (Buffer.byteLength(text) > 64000 && result.recorded && result.imported) {
+          unseen = { parts: { ...unseen.parts, imported: { cut: JSON.stringify(result.imported) } } };
+          result.imported = { error: 'too_large', message: 'Both answers exceed 64 KB.', next: 'Pass history=true to ask these runs alone.' };
+          text = JSON.stringify(result);
+        }
         if (Buffer.byteLength(text) > 64000) {
           const hint = {
             search: 'Lower limit',
@@ -357,7 +363,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
             { code: 'too_large', [UNSEEN]: { cut: text } },
           );
         }
-        return finish(result, remaining(result, raw[UNSEEN]), true);
+        return finish(result, remaining(result, unseen), true);
       } catch (error) {
         const problem = failure(error, validFields);
         if (hosted && problem.status === 401) {

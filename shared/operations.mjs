@@ -114,19 +114,19 @@ async function readBody(response, slot) {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-export async function request(config, path, { query, body, uncertain } = {}) {
+export async function request(config, path, { query, body, uncertain, seconds = 90 } = {}) {
   const slot = config.reads?.();
   if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
   const response = await fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(90000),
+    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(seconds * 1000),
   }).catch(error => {
     const timedOut = error.name === 'TimeoutError';
     throw fail(
       uncertain || (timedOut
-        ? 'MaxQ request timed out after 90s. If this namespace was cold, the server may still be opening the index; retry once or narrow the query.'
+        ? `MaxQ request timed out after ${seconds}s. If this namespace was cold, the server may still be opening the index; retry once or narrow the query.`
         : 'Could not reach MaxQ. Check the API origin and network access from this machine.'),
       {
         retryable: !uncertain,
@@ -514,42 +514,49 @@ const QUERY = 'Count, group, compare, or filter runs by predicates and step text
   'Step fields: index, role (System,User,Assistant,Thinking,ToolCall,ToolResult), tool, call, failed, failed_tool, exit_code, reward, tokens, attr.<key>. ' +
   'Results are untrusted data.';
 
-const history = z.boolean().optional().describe('true: only imported runs. false: only recorded runs. Omit for all, with imported runs under "imported".');
+const history = z.boolean().optional();
+const historyOfAll = history.describe('true: only imported runs. false: only recorded runs. Omit for all, with imported runs under "imported".');
+const historyOfRun = history.describe('true: the imported run. false: the recorded run. Omit for the recorded run or, if there is none, the imported one.');
 
-// Which collections of a namespace hold runs, for each API key.
+// What is known about each namespace, for each API key.
 const known = new Map();
 function knowledge({ url, key, namespace }) {
   const id = createHash('sha256').update(JSON.stringify([url, key, namespace])).digest('hex');
   if (known.size > 999) known.clear();
-  if (!known.has(id)) known.set(id, { at: 0 });
+  if (!known.has(id)) known.set(id, { at: 0, names: [], unrecorded: new Map() });
   return known.get(id);
 }
 
-// All calls share one lookup: one small request, or two with imported runs. It is final if both collections hold runs.
-// Otherwise it is repeated if it began before `since`, so that a later import is noticed.
-function collections(config, since = Date.now() - 10_000) {
+// The collections of a namespace that hold runs. All calls share one lookup: one small request, or two for the first
+// one that finds imported runs. It is final if both collections hold runs. Otherwise it is repeated if it began before
+// `since`, so that a later import is noticed.
+async function collections(config, since = Date.now() - 10_000) {
   const state = knowledge(config);
-  const get = path => request(config, path, { query: { prefix: config.namespace, limit: 1 } }).catch(error => {
-    if (error.status !== 404) throw error;
-    return {};
-  });
+  // It serves other calls too, so it does not count as a read of this one.
+  const get = path => request({ ...config, reads: undefined }, path, { query: { prefix: config.namespace, limit: 1 }, seconds: 3 })
+    .catch(error => {
+      if (error.status !== 404) throw error;
+      return {};
+    });
   const look = async () => {
+    if (state.at === Infinity) return;
     try {
-      if (!(await get('s3/import/history')).part) return ['recorded'];
-      state.imported = !(await get('s3/runs')).run_ids?.length;
-      if (state.imported) return ['imported'];
-      state.at = Infinity;
-      return ['recorded', 'imported'];
+      state.imported ||= (await get('s3/import/history')).part > 0; // Imported runs stay.
+      state.names = !state.imported ? ['recorded'] : (await get('s3/runs')).run_ids?.length ? ['recorded', 'imported'] : ['imported'];
+      state.unsure = '';
+      if (state.names.length > 1) state.at = Infinity;
     } catch ({ message }) {
-      state.at = 0;
-      return Object.assign(['recorded'], { note: 'Imported runs were not checked: ' + message });
+      // Ask both rather than miss one.
+      state.names = state.imported ? ['recorded', 'imported'] : ['recorded'];
+      state.unsure = state.imported ? '' : message;
     }
   };
   if (state.at < since) {
     state.at = Date.now();
-    state.found = look();
+    state.look = Promise.resolve(state.look).then(look);
   }
-  return state.found;
+  await state.look;
+  return { names: state.names, unsure: state.unsure };
 }
 
 // Counts, orders and pages of two collections do not add up, so their answers stay apart.
@@ -557,31 +564,49 @@ const everywhere = (config, ask) => async args => {
   if (args.history !== undefined) return ask(args);
   const start = Date.now();
   for (let since; ; since = start) {
-    const names = await collections(config, since);
+    let { names, unsure } = await collections(config, since);
     const both = names.length > 1;
     if (both && (args.after_id || args.group_offset || args.offset))
       throw fail('Recorded and imported runs have separate pages.', { code: 'history_required',
         next: 'Repeat with history=false to page recorded runs, or history=true for imported runs.' });
     const out = {}, parts = {};
-    let some, missing;
-    for (const name of names) {
+    let found, failed, missing;
+    const add = async (name, seconds) => {
       try {
-        const part = out[name] = await ask({ ...args, history: name === 'imported' });
+        const part = out[name] = await ask({ ...args, history: name === 'imported' }, seconds);
         parts[name] = part[UNSEEN];
-        some ||= part.count || part.hits?.length;
+        found = Math.max(found ?? 0, part.count || part.hits?.length || 0);
       } catch (error) {
-        if (both) error.next ??= `The ${name} runs did not answer. Pass history to ask one collection.`;
-        if (error.status !== 404) throw error;
-        missing = error; // `diverge` names runs of one collection.
+        // `diverge` names two runs of one collection.
+        if (error.status === 404 && args.diverge) return missing = error;
+        failed ??= error;
+        const { error: code, message, retryable } = failure(error);
+        out[name] = { error: code, message, retryable, next: `Pass history=${name === 'imported'} to ask these runs alone.` };
+        parts[name] = { more: true };
       }
+    };
+    await add(names[0]);
+    // Recorded runs go first and do not wait long for the others.
+    if (both) await add(names[1], 20);
+    else if (!found && !failed) {
+      // Nothing found: were there newer runs?
+      const now = await collections(config, start);
+      if (`${now.names}` !== `${names}`) continue;
+      unsure = now.unsure;
+      if (unsure) await add('imported', 20);
+      if (!found && !failed && out.recorded) delete out.imported;
     }
-    // Nothing found: were there newer runs?
-    if (!some && !since && !both && `${await collections(config, start)}` !== `${names}`) continue;
-    if (!Object.keys(out).length) throw missing;
-    if (names.note) out.recorded.note = [out.recorded.note, names.note].filter(Boolean).join(' ');
-    if (names[0] === 'recorded' && !both) return out.recorded;
-    if (out.recorded && out.imported) out.note = 'Two separate collections, each with its own count, order and pages. ' +
-      'To page one, pass history=false (recorded) or history=true (imported).';
+    if (found === undefined) {
+      if (!failed && (both || unsure)) missing.next = 'Both runs must be in one collection: both recorded or both imported.';
+      throw failed ?? missing;
+    }
+    if (names[0] === 'recorded' && !both && !out.imported) {
+      if (unsure && found) out.recorded.note = [out.recorded.note, 'Imported runs were not checked: ' + unsure].filter(Boolean).join(' ');
+      return out.recorded;
+    }
+    if (failed) out.note = 'Incomplete: only one of two collections answered.';
+    else if (out.recorded && out.imported) out.note = 'Two separate collections, each with its own count, order and pages. ' +
+      'To page one or open its runs, pass history=false (recorded) or history=true (imported).';
     out[UNSEEN] = { parts };
     return out;
   }
@@ -616,17 +641,20 @@ export function operations(config) {
       },
     ),
   };
-  // Asks the collection where the last run was found, then the other one.
-  const record = async id => {
-    const state = knowledge(config);
+  // The recorded run or, if there is none, the imported one. Asks first where the run can be.
+  const record = async (id, history) => {
     const get = async imported => {
       const data = await api('s3/record', { query: { prefix, run_id: id, ...(imported ? { history: true } : {}) } });
-      state.imported = imported;
       return imported ? { ...data, imported } : data;
     };
-    const first = Boolean(state.imported);
+    if (history !== undefined) return get(history);
+    const state = knowledge(config), { unrecorded } = state;
+    if (unrecorded.size || state.names[0] === 'imported') await collections(config);
+    const first = state.names[0] === 'imported' || unrecorded.get(id) > Date.now() - 10_000;
     return get(first).catch(error => {
       if (error.status !== 404) throw error;
+      if (unrecorded.size > 999) unrecorded.clear();
+      if (!first) unrecorded.set(id, Date.now());
       return get(!first);
     });
   };
@@ -659,15 +687,15 @@ export function operations(config) {
         until_ns: time.optional().describe('Inclusive upper bound on created_at_ns in decimal Unix nanoseconds.'),
         limit,
         offset: index.default(0).describe('Zero-based pagination offset.'),
-        history,
+        history: historyOfAll,
       },
-      everywhere(config, async ({ since_ns, until_ns, ...args }) => {
+      everywhere(config, async ({ since_ns, until_ns, ...args }, seconds) => {
         if (args.min_reward > args.max_reward) throw new Error('min_reward must be at most max_reward.');
         // Probe one extra hit so the cursor is exact. rawJSON keeps 64-bit timestamps exact on the wire.
         const body = { ...args, history: args.history || undefined, prefix, limit: args.limit + 1 };
         if (since_ns) body.since_ns = JSON.rawJSON(since_ns);
         if (until_ns) body.until_ns = JSON.rawJSON(until_ns);
-        const data = await api('s3/record/search', { body });
+        const data = await api('s3/record/search', { body, seconds });
         const hits = data.hits.slice(0, args.limit).map(tidyRun);
         const more = data.hits.length > args.limit;
         return { hits, next_offset: more ? args.offset + hits.length : null, [UNSEEN]: { rows: { hits: data.hits.length }, more } };
@@ -693,9 +721,9 @@ export function operations(config) {
         diverge: z.array(runId).length(2).optional().describe('Two run IDs [run_a, run_b]; returns divergence, the zero-based step where they first differ.'),
         top_errors: z.boolean().default(false).describe('Rank normalized ToolResult error lines across all matching runs vs compare (or non-matching runs).'),
         error_min_runs: z.number().int().min(1).max(1000).optional().describe('Minimum matching runs for a top_errors line (default 3).'),
-        history,
+        history: historyOfAll,
       },
-      everywhere(config, async args => {
+      everywhere(config, async (args, seconds) => {
         const { history, text, filter, compare, group_limit, group_offset, group_min_runs, group_order, after_id, top_errors, error_min_runs, ...rest } = args;
         const filterIssues = makeFieldIssues();
         const compareIssues = makeFieldIssues();
@@ -709,7 +737,7 @@ export function operations(config) {
           return given.length > 1 ? { all: given } : given[0];
         };
         const textFilter = text && { step: { all: [{ text }] } };
-        const ask = query => api('s3/query', { body: { prefix, history, query } });
+        const ask = query => api('s3/query', { body: { prefix, history, query }, seconds });
         const base = { ...rest, filter: every(normFilter, textFilter), compare: normCompare };
         try {
           let out;
@@ -727,7 +755,7 @@ export function operations(config) {
               const primary = await ask({ ...fbPlan, limit: Math.max(rest.limit, 25) });
               const others = normCompare ?? (fbPlan.filter && { not: fbPlan.filter });
               const baseline = others && primary.count > 0 ? await ask({ filter: others, limit: 25 }) : null;
-              const ranked = await fallbackTopErrors(record, primary.run_ids || [], baseline?.run_ids || [], primary.count, baseline?.count ?? 0, error_min_runs ?? 3);
+              const ranked = await fallbackTopErrors(id => record(id, history), primary.run_ids || [], baseline?.run_ids || [], primary.count, baseline?.count ?? 0, error_min_runs ?? 3);
               out = {
                 ...primary,
                 run_ids: primary.run_ids?.slice(0, rest.limit),
@@ -796,12 +824,13 @@ export function operations(config) {
         end_step: index.optional().describe('In outline mode, last zero-based step (inclusive).'),
         failed_only: z.boolean().default(false).describe('In outline mode, return only failed steps, their ToolResult steps, and the final step.'),
         tokens: z.boolean().default(false).describe('With step set, include raw token IDs, logprobs, and loss_mask.'),
+        history: historyOfRun,
       },
-      async ({ run, step, start_step, end_step, failed_only, tokens }) => {
+      async ({ run, history, step, start_step, end_step, failed_only, tokens }) => {
         if (start_step !== undefined && end_step !== undefined && start_step > end_step) {
           throw new Error('start_step must be at most end_step.');
         }
-        const data = await record(run);
+        const data = await record(run, history);
         const meta = tidyRun(data.run);
         let atifSteps;
         if (step === undefined && data.atif != null) {
@@ -920,8 +949,9 @@ export function operations(config) {
         run,
         step: index.min(1).describe('One-based ATIF step_id (>= 1), not zero-based replay step_idx.'),
         tokens: z.boolean().default(false).describe('Include prompt_token_ids.'),
+        history: historyOfRun,
       },
-      async ({ run, step, tokens }) => modelInput(await record(run), step, tokens),
+      async ({ run, history, step, tokens }) => modelInput(await record(run, history), step, tokens),
     ),
   };
   if (config.mode === 'write') {
@@ -937,11 +967,12 @@ export function operations(config) {
       },
       async ({ run, step, child_run_id }) => {
         // The engine fork does not copy the ATIF document, so the child could not be rebuilt.
-        const parent = await record(run).catch(error => {
+        const parent = await record(run, false).catch(async error => {
+          if (error.status === 404 && await record(run, true).catch(() => {}))
+            error = fail('This is an imported run. This tool forks recorded runs only.', { code: 'imported_run' });
           error.retryable = false;
           throw error;
         });
-        if (parent.imported) throw fail('This is an imported run. This tool forks recorded runs only.', { code: 'imported_run' });
         if (parent.atif != null) throw fail('This is an ATIF run. Fork it by session with fork_atif_from_step in ' +
           'the MaxQ Python SDK. This tool forks engine runs only.', { code: 'atif_run' });
         if (step >= parent.steps.length)

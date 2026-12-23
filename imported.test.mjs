@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createHostedMcpHandler } from './hosted/mcp.mjs';
+import { UNSEEN, operations, remaining } from './shared/operations.mjs';
 import { step } from './integration/records.mjs';
 
 const root = import.meta.dirname;
@@ -18,11 +19,12 @@ const importedRuns = [0, 1, 2, 3, 4].map(i =>
   makeRun(`20000000-0000-4000-8000-00000000000${i}`, i < 2 ? 'Failed' : 'Succeeded', 'imported text'));
 
 // Answers as maxq-server does. `requests` lists what arrived, `store` holds the runs of each collection.
+// `failures` replaces the answer of a path, or of its imported or recorded side alone.
 async function setup(t, namespaces) {
   const requests = [];
   const failures = new Map();
   const missing = { status: 404, body: { code: 'NOT_FOUND', message: 'not found' } };
-  const summary = run => ({ run_id: run.id, model_id: 'm', status: run.status, step_count: 1, total_tokens: 1, tokenizer });
+  const summary = run => ({ run_id: run.id, model_id: 'm', status: run.status, step_count: 1, total_tokens: 1, tokenizer, tags: run.tags ?? {} });
   const api = (path, args) => {
     const store = namespaces[args.prefix];
     const history = args.history === true || args.history === 'true';
@@ -32,7 +34,7 @@ async function setup(t, namespaces) {
     if (path === 's3/record') {
       const run = runs.find(r => r.id === args.run_id);
       const atif = JSON.stringify({ session_id: 's', steps: [{ source: 'user', message: 'hello' }] });
-      return run ? { run: { ...summary(run), tags: {} }, atif, steps: [step('ToolResult', run.text)] } : missing;
+      return run ? { run: summary(run), atif, steps: [step('ToolResult', run.text)] } : missing;
     }
     if (path === 's3/record/search') {
       const hits = runs.filter(r => !args.status || r.status === args.status).map(r => ({ ...summary(r), score: 1 }));
@@ -56,8 +58,10 @@ async function setup(t, namespaces) {
     const path = url.pathname.replace('/v1/', '');
     const args = text ? JSON.parse(text) : Object.fromEntries(url.searchParams);
     requests.push({ path, args, key: req.headers.authorization });
-    const reply = failures.get(path) ?? api(path, args);
-    res.writeHead(reply.status ?? 200).end(JSON.stringify(reply.body ?? reply));
+    const side = path + (args.history === true || args.history === 'true' ? ' imported' : ' recorded');
+    const reply = failures.get(side) ?? failures.get(path) ?? api(path, args);
+    if (reply.delay) await new Promise(done => setTimeout(done, reply.delay));
+    res.writeHead(reply.status ?? 200).end(JSON.stringify(reply.body ?? (reply.delay ? api(path, args) : reply)));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -138,8 +142,13 @@ test('both kinds: each answer stands under its name, and nothing is added up', a
     assert.deepEqual(next.run_ids, importedRuns.slice(2, 4).map(r => r.id));
     const pair = await via('query', { diverge: [importedRuns[0].id, importedRuns[2].id], limit: 0 });
     assert.deepEqual([pair.recorded, pair.imported.divergence, pair.note], [undefined, 7, undefined]);
+    const live = await via('query', { diverge: [recordedRuns[0].id, recordedRuns[2].id], limit: 0 });
+    assert.deepEqual([live.recorded?.divergence, live.imported, live.note], [7, undefined, undefined]);
     const across = await via('query', { diverge: [importedRuns[0].id, recordedRuns[2].id], limit: 0 });
     assert.equal(across.error, 'not_found');
+    assert.match(across.next, /in one collection/);
+    // An error of the input is told as it is.
+    assert.equal((await via('search', { min_reward: 2, max_reward: 1 })).hint, 'min_reward must be at most max_reward.');
     for (const [kind, runs] of [[undefined, recordedRuns], [true, importedRuns], [undefined, recordedRuns]])
       assert.equal((await via('replay', { run: runs[1].id })).imported, kind);
   }
@@ -196,12 +205,14 @@ test('without the lookup the answer says what it does not cover', async t => {
   const unsure = await call('query');
   assert.equal(unsure.count, 3);
   assert.match(unsure.note, /Imported runs were not checked/);
-  failures.set('s3/import/history', { status: 404, body: '' }); // An older server.
-  assert.equal((await call('query')).note, undefined);
+  const older = await local(t, recordedRuns, []);
+  older.failures.set('s3/import/history', { status: 404, body: '' });
+  assert.equal((await older.call('query')).note, undefined);
   failures.clear();
   assert.equal((await call('query', { filter: { field: ['status', 'eq', 'Cancelled'] } })).imported.count, 0);
   failures.set('s3/query', { status: 429, body: { code: 'LIMIT', message: 'slow down' } });
-  assert.match((await call('query')).next, /recorded runs did not answer/);
+  const refused = await call('query');
+  assert.deepEqual([refused.error, refused.hint], ['limit', 'Wait before retrying.']);
 });
 
 test('fork refuses an imported run', async t => {
@@ -210,8 +221,170 @@ test('fork refuses an imported run', async t => {
   assert.equal(count('s3/record/fork'), 0);
 });
 
+const limited = { status: 429, body: { code: 'RATE_LIMITED', message: 'slow down' } };
+const none = { filter: { field: ['status', 'eq', 'Cancelled'] } };
+
+// The operations in this process, with a clock that the test moves.
+async function inside(t, recorded, imported) {
+  const store = { recorded, imported };
+  const api = await setup(t, { sample: store });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const config = { url: api.url, key: 'example', mode: 'write', namespace: 'sample' };
+  const tools = operations(config);
+  const call = async (name, args = {}) => tools[name].call(tools[name].schema.parse(args));
+  return { ...api, config, store, call, later: ms => t.mock.timers.tick(ms) };
+}
+
+test('an ID in both collections opens the recorded run, whatever was opened before', async t => {
+  const twin = makeRun(importedRuns[3].id, 'Failed', 'recorded twin');
+  const { call, cli } = await local(t, [...recordedRuns, twin], importedRuns);
+  const seen = run => [run.imported, run.steps?.[0].preview];
+  for (const before of [importedRuns[2].id, recordedRuns[0].id]) {
+    await call('replay', { run: before });
+    for (const via of [call, cli]) {
+      assert.deepEqual(seen(await via('replay', { run: twin.id })), [undefined, 'recorded twin']);
+      assert.deepEqual(seen(await via('replay', { run: twin.id, history: false })), [undefined, 'recorded twin']);
+      assert.deepEqual(seen(await via('replay', { run: twin.id, history: true })), [true, 'imported text']);
+      assert.equal((await via('model_input', { run: twin.id, step: 2 })).imported, undefined);
+      assert.equal((await via('model_input', { run: twin.id, step: 2, history: true })).imported, true);
+    }
+    // This stub gives every run an ATIF document, which fork refuses after it has found the recorded run.
+    assert.equal((await call('fork', { run: twin.id, step: 0, confirm: true })).error, 'atif_run');
+  }
+  assert.equal((await call('replay', { run: recordedRuns[0].id, history: true })).error, 'not_found');
+});
+
+test('a failed lookup never hides imported runs', async t => {
+  const { call, later, failures, count } = await inside(t, [], importedRuns);
+  assert.equal((await call('query')).imported.count, 5);
+  // Known before, then refused.
+  failures.set('s3/import/history', limited).set('s3/runs', limited);
+  later(11_000);
+  assert.equal((await call('query')).imported.count, 5);
+  assert.equal((await call('search')).imported.hits.length, 5);
+  // Refused from the start: an empty answer is given only after both were asked.
+  const fresh = await local(t, [], importedRuns);
+  fresh.failures.set('s3/import/history', limited);
+  const first = await fresh.call('query');
+  assert.deepEqual([first.recorded.count, first.imported.count], [0, 5]);
+  // Imported runs were found, and only the question for recorded ones is refused.
+  const half = await local(t, [], importedRuns);
+  half.failures.set('s3/runs', { status: 403, body: { code: 'ACCESS_DENIED', message: 'no' } });
+  for (const name of ['query', 'search']) assert.ok((await half.call(name)).imported);
+  // A refused lookup is not repeated by every call.
+  const asked = count('s3/runs');
+  for (let i = 0; i < 5; i++) await call('query');
+  assert.equal(count('s3/runs'), asked);
+});
+
+test('without a lookup and with nothing imported the answer stays flat', async t => {
+  const { call, failures, requests } = await local(t, recordedRuns, []);
+  failures.set('s3/import/history', { status: 403, body: { code: 'ACCESS_DENIED', message: 'no' } });
+  for (let i = 0; i < 3; i++) assert.equal((await call('query')).count, 3);
+  assert.equal(requests.length, 4);
+  const empty = await call('query', none);
+  assert.deepEqual([empty.count, empty.imported, empty.note], [0, undefined, undefined]);
+});
+
+test('one collection that fails does not take the answer of the other', async t => {
+  const { raw, call, cli, failures } = await local(t, recordedRuns, importedRuns);
+  for (const [name, path, size] of [['query', 's3/query', part => part.count], ['search', 's3/record/search', part => part.hits?.length]]) {
+    for (const [bad, good, runs] of [['imported', 'recorded', 3], ['recorded', 'imported', 5]]) {
+      failures.set(`${path} ${bad}`, limited);
+      for (const via of [call, cli]) {
+        const answer = await via(name);
+        assert.equal(size(answer[good]), runs);
+        const { error, retryable, next } = answer[bad];
+        assert.deepEqual([error, retryable, next], ['rate_limited', true, `Pass history=${bad === 'imported'} to ask these runs alone.`]);
+        assert.match(answer.note, /Incomplete/);
+      }
+      assert.match((await raw(name)).content.at(-1).text, /\+$/);
+      failures.clear();
+    }
+  }
+  // Two run IDs that recorded runs do not have, and no word from the imported ones: not "not found".
+  failures.set('s3/query imported', limited);
+  assert.equal((await call('query', { diverge: importedRuns.slice(0, 2).map(r => r.id) })).error, 'rate_limited');
+});
+
+test('slow imported runs or a slow lookup do not hold up recorded runs', async t => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const { call, failures } = await inside(t, recordedRuns, importedRuns);
+  await call('search', { limit: 1 });
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 20_000 ? 100 : ms));
+  failures.set('s3/record/search imported', { delay: 1000 });
+  const page = await call('search');
+  assert.deepEqual([page.recorded.hits.length, page.imported.error], [3, 'timeout']);
+  t.mock.timers.reset();
+  const other = await inside(t, recordedRuns, []);
+  AbortSignal.timeout.mock.mockImplementation(ms => timeout(ms === 3000 ? 100 : ms));
+  other.failures.set('s3/import/history', { delay: 1000 });
+  const query = await other.call('query');
+  assert.equal(query.count, 3);
+  assert.match(query.note, /not checked/);
+});
+
+test('recorded runs that fit alone are not refused because of the imported ones', async t => {
+  const long = runs => runs.map(r => ({ ...r, id: r.id, tags: { note: 'x'.repeat(9000) } }));
+  const { raw, call } = await local(t, long([...recordedRuns, ...recordedRuns]), long(importedRuns));
+  const page = await call('search');
+  assert.deepEqual([page.recorded?.hits.length, page.imported?.error], [6, 'too_large']);
+  assert.match(page.imported.next, /history=true/);
+  assert.equal((await call('search', { history: true })).hits.length, 5);
+  assert.ok(parseInt((await raw('search')).content.at(-1).text.slice(18)) > 5 * 9000 / 3.4);
+});
+
+test('the lookup is repeated after 10 seconds until both kinds are found', async t => {
+  const { call, later, store, count, requests } = await inside(t, [...recordedRuns], []);
+  const lookups = () => [count('s3/import/history'), count('s3/runs')];
+  for (let i = 0; i < 3; i++) await call('query');
+  assert.deepEqual(lookups(), [1, 0]);
+  store.imported = importedRuns;
+  later(9000);
+  assert.equal((await call('query')).count, 3);
+  later(2000);
+  assert.equal((await call('query')).imported.count, 5);
+  assert.deepEqual(lookups(), [2, 1]);
+  for (let i = 0; i < 3; i++, later(20_000)) await call('query', none);
+  assert.deepEqual(lookups(), [2, 1]);
+  // With one kind, an empty answer costs one more request.
+  for (const runs of [[recordedRuns, []], [[], importedRuns]]) {
+    t.mock.timers.reset();
+    const one = await inside(t, ...runs);
+    await one.call('query');
+    one.requests.length = 0;
+    for (let i = 0; i < 5; i++) { one.later(1); await one.call('query', none); }
+    assert.equal(one.requests.length, 10);
+  }
+  assert.ok(requests.length);
+});
+
+test('one step of an imported run has the mark, and a part of unknown size its plus', async t => {
+  const { call } = await inside(t, recordedRuns, importedRuns);
+  assert.equal((await call('replay', { run: importedRuns[0].id, step: 0 })).imported, true);
+  assert.equal('imported' in JSON.parse(JSON.stringify(await call('replay', { run: recordedRuns[0].id, step: 0 }))), false);
+  const search = await call('search', { limit: 1 });
+  assert.equal(search[UNSEEN].parts.imported.more, true);
+  assert.match(remaining(search, search[UNSEEN]), /^tokens remaining: \d+\+$/);
+  assert.match(remaining({ a: {}, b: {} }, { parts: { a: {}, b: {} } }), /^tokens remaining: 0$/);
+});
+
+test('a process forgets namespaces after a thousand', async t => {
+  const namespaces = Object.fromEntries(Array.from({ length: 1001 }, (_, i) => ['n' + i, { recorded: recordedRuns, imported: [] }]));
+  const { url, requests } = await setup(t, namespaces);
+  const ask = async namespace => {
+    const { query } = operations({ url, key: 'many', mode: 'read', namespace });
+    await query.call(query.schema.parse({}));
+  };
+  await ask('n0');
+  for (let i = 1; i < 1001; i += 50) await Promise.all(Array.from({ length: 50 }, (_, j) => ask('n' + (i + j))));
+  await ask('n0');
+  assert.equal(requests.filter(r => r.path === 's3/import/history' && r.args.prefix === 'n0').length, 2);
+});
+
 test('hosted calls share lookups for one key and namespace only', async t => {
-  const api = await setup(t, { old: { recorded: [], imported: importedRuns }, live: { recorded: recordedRuns, imported: [] } });
+  const api = await setup(t, { old: { recorded: [], imported: importedRuns }, live: { recorded: recordedRuns, imported: [] },
+    mixed: { recorded: recordedRuns, imported: importedRuns } });
   let key = 'one';
   const handler = await createHostedMcpHandler(() => ({ url: api.url, key, mode: 'account' }));
   const client = new Client({ name: 'test', version: '1' });
@@ -224,8 +397,10 @@ test('hosted calls share lookups for one key and namespace only', async t => {
     assert.deepEqual([old.imported.count, live.count], [5, 3]);
   }
   assert.deepEqual([api.count('s3/import/history'), api.count('s3/runs')], [2, 1]);
+  const pair = await client.callTool({ name: 'query', arguments: { namespace: 'mixed', diverge: recordedRuns.slice(0, 2).map(r => r.id), limit: 0 } });
+  assert.equal(read(pair).recorded?.divergence, 7);
   key = 'two';
   await call('live');
-  assert.deepEqual(api.requests.filter(r => r.path === 's3/import/history').map(r => r.key).sort(),
+  assert.deepEqual(api.requests.filter(r => r.path === 's3/import/history' && r.args.prefix !== 'mixed').map(r => r.key).sort(),
     ['Bearer one', 'Bearer one', 'Bearer two']);
 });

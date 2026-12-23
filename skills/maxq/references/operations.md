@@ -64,6 +64,7 @@ Inspect one recorded or imported run. Omit step for the run summary, atif boolea
 - `end_step` (integer, optional, minimum 0, maximum 4294967294) In outline mode, last zero-based step (inclusive).
 - `failed_only` (boolean, optional, default false) In outline mode, return only failed steps, their ToolResult steps, and the final step.
 - `tokens` (boolean, optional, default false) With step set, include raw token IDs, logprobs, and loss_mask.
+- `history` (boolean, optional) true: the imported run. false: the recorded run. Omit for the recorded run or, if there is none, the imported one.
 
 ## model_input
 
@@ -74,6 +75,7 @@ Reconstruct exact ATIF LLM prompt messages, tool definitions, and token provenan
 - `run` (string, required) Run ID string copied from search.hits or query.run_ids.
 - `step` (integer, required, minimum 1, maximum 4294967294) One-based ATIF step_id (>= 1), not zero-based replay step_idx.
 - `tokens` (boolean, optional, default false) Include prompt_token_ids.
+- `history` (boolean, optional) true: the imported run. false: the recorded run. Omit for the recorded run or, if there is none, the imported one.
 
 ## fork
 
