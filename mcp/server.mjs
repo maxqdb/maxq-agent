@@ -361,7 +361,7 @@ export async function serve(config, reload) {
   // New columns or values matter, other counts and times do not: a new list costs the agent its prompt cache.
   const shape = list => JSON.stringify(list ?? null).replace(/[\d,]+/g, '');
   async function refresh(pause = 1000) {
-    asked = Date.now();
+    asked = Infinity; // One at a time.
     try {
       const next = await forOthers(() => listTools(config, true));
       if (list === undefined || next && shape(next) !== shape(list)) server?.offer(next);
@@ -369,7 +369,7 @@ export async function serve(config, reload) {
     } catch (error) {
       reason = error.message;
       if (error.retryAfter || error.retryable) return again(Math.max(error.retryAfter ?? 0, pause));
-    }
+    } finally { asked = Date.now(); }
     answered();
   }
   function again(pause) {

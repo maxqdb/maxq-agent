@@ -46,7 +46,7 @@ Restart the client. Clients with MCP Skills load `skill://maxq/SKILL.md`. Others
 
 ## Tools by profile
 
-A current server describes its own read-only tools, among them `sql`. They replace the read tools below, unless `MAXQ_ALL_TOOLS=1` is set.
+A current server describes its own read-only tools, among them `sql`. They replace the read tools below, unless `MAXQ_ALL_TOOLS=1` is set. Until the server has described them, they have short descriptions from this package.
 
 `save_to` writes all rows of a result to a file in the folder where the MCP server runs. It never replaces a file that it did not write itself.
 
