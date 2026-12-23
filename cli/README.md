@@ -36,7 +36,7 @@ The commands, their flags and their help come from the server. The first require
 
 `maxq` uses the profile in `MAXQ_PROFILE`, else the `MAXQ_URL` variables described below, else your only saved profile. `maxq-agent lab sql "SELECT 1"` does the same for a named profile.
 
-If the server has no such tools, `maxq` says so. Use the operations below. They also read runs ingested as token batches and text stored only as tokens, which the server's own tools do not show.
+If the server has no such tools, `maxq` says so. Use the operations below. They also read runs ingested as token batches and text stored only as byte tokens, which the server's own tools do not show.
 
 ## Find a failed run
 

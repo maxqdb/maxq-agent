@@ -15,7 +15,7 @@ If your MaxQ tools include `sql`, use them as they describe themselves. In a she
 
 An error says what would have been right: correct the call. If runs are still being prepared, wait a moment and send the same call again.
 
-Runs ingested as token batches, and text stored only as tokens, are missing here. `maxq-agent` reads both, and so does local MCP with `MAXQ_ALL_TOOLS=1`.
+Runs ingested as token batches, and text stored only as byte tokens, are missing here. `maxq-agent` reads both, and so does local MCP with `MAXQ_ALL_TOOLS=1`.
 
 ## With other servers
 

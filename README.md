@@ -24,7 +24,7 @@ See [Local MCP setup](mcp/README.md).
 
 Some MaxQ servers describe read-only tools of their own, among them `sql`, and answer with finished text. The clients show these tools as the server describes them and leave out the older read tools, because a short list is quicker to choose from. Set `MAXQ_ALL_TOOLS=1` for the local MCP server to have both. `fork` and `usage` stay.
 
-The server's own tools do not show runs that were ingested as token batches, or text that was stored only as tokens. The older tools and `maxq-agent` read both.
+The server's own tools do not show runs that were ingested as token batches, or text that was stored only as byte tokens. The older tools and `maxq-agent` read both.
 
 With other servers, and for a hosted connection to an account with several projects, you get `stats`, `search`, `query`, `replay` and `model_input` as before.
 

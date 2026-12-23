@@ -282,7 +282,7 @@ function canonicalizeFieldValue(name, value, inStep) {
   return value;
 }
 
-const mayMiss = what => `This server may not know ${what}. If so, 0 proves nothing.`;
+const mayMiss = what => `This server may not know ${what}. If so, an empty answer proves nothing.`;
 
 // Adds what may be wrong with a field, as a sentence for the case that nothing matches.
 function checkFieldName(name, inStep, issues, inGroup = false) {
@@ -314,7 +314,7 @@ function normalizeExpr(expr, inStep = false, issues = new Set()) {
     const [name, op, value] = field;
     checkFieldName(name, inStep, issues);
     const known = canonicalizeFieldValue(name, value, inStep);
-    if (name === 'status' && !STATUSES.includes(known)) issues.add(mayMiss('status ' + known));
+    if (name === 'status' && !STATUSES.includes(known)) issues.add(mayMiss('status ' + known + (known === 'Unknown' ? ' and count such runs as Succeeded' : '')));
     return { field: [name, op, known] };
   }
   if (Array.isArray(all)) return { all: all.map(x => inner(x)) };
