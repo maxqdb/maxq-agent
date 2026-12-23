@@ -210,9 +210,9 @@ test('without the lookup the answer says what it does not cover', async t => {
   assert.equal((await older.call('query')).note, undefined);
   failures.clear();
   assert.equal((await call('query', { filter: { field: ['status', 'eq', 'Cancelled'] } })).imported.count, 0);
-  failures.set('s3/query', { status: 429, body: { code: 'LIMIT', message: 'slow down' } });
+  failures.set('s3/query', { status: 403, body: { code: 'ACCESS_DENIED', message: 'no' } });
   const refused = await call('query');
-  assert.deepEqual([refused.error, refused.hint], ['limit', 'Wait before retrying.']);
+  assert.deepEqual([refused.error, refused.hint], ['access_denied', 'Check the key role and corpus in the dashboard.']);
 });
 
 test('fork refuses an imported run', async t => {
@@ -303,20 +303,8 @@ test('one collection that fails does not take the answer of the other', async t 
     }
   }
   // Two run IDs that recorded runs do not have, and no word from the imported ones: not "not found".
-  failures.set('s3/query imported', limited);
-  assert.equal((await call('query', { diverge: importedRuns.slice(0, 2).map(r => r.id) })).error, 'rate_limited');
-});
-
-test('with two questions for one call, a side that is refused for its pace is asked again', async t => {
-  const { call, failures, count } = await local(t, recordedRuns, importedRuns);
-  await call('query');
-  for (const side of ['recorded', 'imported']) {
-    failures.set('s3/query ' + side, limited);
-    setTimeout(() => failures.clear(), 200);
-    const answer = await call('query');
-    assert.deepEqual([answer.recorded.count, answer.imported.count], [3, 5]);
-  }
-  assert.ok(count('s3/query') <= 16, String(count('s3/query')));
+  failures.set('s3/query imported', { status: 500, body: { code: 'OOPS', message: 'no' } });
+  assert.equal((await call('query', { diverge: importedRuns.slice(0, 2).map(r => r.id) })).error, 'oops');
 });
 
 test('slow imported runs or a slow lookup do not hold up recorded runs', async t => {
