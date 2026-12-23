@@ -95,8 +95,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
     for (;;) {
       await (from || line.active + 1 > line.limit ? park(enter) : enter());
       // The time for the answer starts here, after the wait.
-      const signals = [AbortSignal.timeout(seconds * 1000)];
-      if (signal && !write) signals.push(signal);
+      const signals = [seconds && AbortSignal.timeout(seconds * 1000), !write && signal].filter(Boolean);
       const response = await fetch(url, { ...init, signal: AbortSignal.any(signals) });
       const { status } = response, now = Date.now();
       if (response.ok && response.body) {
