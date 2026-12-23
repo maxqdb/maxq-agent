@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
@@ -48,11 +48,6 @@ export const targetSettings = z.object({
 }).refine(v => (v.mode === 'audit') === !v.namespace, 'Specify one corpus for read or write access.');
 
 export const settings = targetSettings.safeExtend({ key: z.string().trim().min(1) });
-
-// Internal to hosted OAuth. Local profiles always require a fixed read namespace.
-export const accountSettings = z.strictObject({
-  url: targetSettings.shape.url, key: settings.shape.key, mode: z.literal('account'),
-});
 
 const uncertainFork = 'Fork outcome unknown. Retry with the same child ID, or search by parent_run_id first.';
 const hints = {
@@ -161,12 +156,8 @@ function tidyRun(meta) {
 
 // Time-ordered UUIDv7, the same child ID format as the Python SDK.
 function newRunId() {
-  const bytes = randomBytes(16);
-  bytes.writeUIntBE(Date.now(), 0, 6);
-  bytes[6] = 0x70 | (bytes[6] & 0x0f);
-  bytes[8] = 0x80 | (bytes[8] & 0x3f);
-  const h = bytes.toString('hex');
-  return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-');
+  const time = Date.now().toString(16).padStart(12, '0');
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${randomUUID().slice(15)}`;
 }
 
 function extractChatAttrText(attrs) {
@@ -492,12 +483,8 @@ async function fallbackTopErrors(record, filterIds, compareIds, totalFilter, tot
 }
 
 function cmpReward(a, b, desc) {
-  const af = typeof a === 'number' && Number.isFinite(a);
-  const bf = typeof b === 'number' && Number.isFinite(b);
-  if (af && bf) return desc ? b - a : a - b;
-  if (af) return -1;
-  if (bf) return 1;
-  return 0;
+  const [af, bf] = [a, b].map(Number.isFinite);
+  return af && bf ? (desc ? b - a : a - b) : bf - af;
 }
 
 function compactGroupStats(stats) {
@@ -674,41 +661,24 @@ export function operations(config) {
         const textFilter = text !== undefined ? { step: { all: [{ text }] } } : undefined;
         const baseParts = [normFilter, textFilter].filter(Boolean);
         const baseCombined = baseParts.length > 1 ? { all: baseParts } : baseParts[0];
+        // Fields that are undefined are not sent.
         const plan = {
-          ...rest,
-          ...(baseCombined !== undefined ? { filter: baseCombined } : {}),
-          ...(normCompare !== undefined ? { compare: normCompare } : {}),
-          ...(after_id !== undefined ? { after_id } : {}),
-          ...(top_errors ? { top_errors: true } : {}),
-          ...(error_min_runs !== undefined ? { error_min_runs } : {}),
+          ...rest, filter: baseCombined, compare: normCompare, after_id, top_errors: top_errors || undefined, error_min_runs,
         };
         try {
           let out;
           try {
             out = await api('s3/query', { body: { prefix, history, query: plan } });
             if (out.top_errors && !Array.isArray(out.top_errors) && Array.isArray(out.top_errors.errors)) {
-              const te = out.top_errors;
-              out = {
-                ...out,
-                step_scope: te.step_scope,
-                min_runs: te.min_runs,
-                runs_scanned_filter: te.runs_scanned_filter,
-                total_filter_runs: te.total_filter_runs,
-                runs_scanned_compare: te.runs_scanned_compare,
-                total_compare_runs: te.total_compare_runs,
-                top_errors: te.errors,
-              };
+              const { errors, ...scan } = out.top_errors;
+              out = { ...out, ...scan, top_errors: errors };
             }
           } catch (err) {
             if (!isUnknownQueryField(err)) throw err;
             const op = rest.order === '-id' ? 'lt' : 'gt';
             const fbParts = [normFilter, textFilter, after_id !== undefined ? { field: ['id', op, after_id] } : undefined].filter(Boolean);
             const fbFilter = fbParts.length > 1 ? { all: fbParts } : fbParts[0];
-            const fbPlan = {
-              ...rest,
-              ...(fbFilter !== undefined ? { filter: fbFilter } : {}),
-              ...(normCompare !== undefined ? { compare: normCompare } : {}),
-            };
+            const fbPlan = { ...rest, filter: fbFilter, compare: normCompare };
             if (top_errors) {
               const primary = await api('s3/query', { body: { prefix, history, query: { ...fbPlan, limit: Math.max(rest.limit, 25) } } });
               const cmpFilter = normCompare ?? (fbFilter ? { not: fbFilter } : undefined);

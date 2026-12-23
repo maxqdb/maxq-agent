@@ -1,7 +1,13 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
-import { accountSettings, settings } from '../shared/operations.mjs';
+import { z } from 'zod';
+import { settings, targetSettings } from '../shared/operations.mjs';
+
+// Local profiles always require a fixed read namespace.
+const accountSettings = z.strictObject({
+  url: targetSettings.shape.url, key: settings.shape.key, mode: z.literal('account'),
+});
 
 const InvalidClientMetadataError = msg => new OAuthError(OAuthErrorCode.InvalidClientMetadata, msg);
 const InvalidGrantError = msg => new OAuthError(OAuthErrorCode.InvalidGrant, msg);
