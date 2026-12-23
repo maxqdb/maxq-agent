@@ -254,22 +254,23 @@ async function findTools(config, entry) {
 
 // Every request builds its own MCP server, so the list is kept for a while. It describes stored data, so the entry
 // belongs to the API key and never to the name of the namespace alone.
-function toolCache({ entries = 500, keepMs = 30_000, retryMs = 5000, waitMs = 2000, renewMs = 500 } = {}) {
+function toolCache({ entries = 500, keepMs = 30_000, retryMs = 5000, waitMs = 2000 } = {}) {
   const cache = new Map();
   return async config => {
     const id = createHash('sha256').update(JSON.stringify([config.url, config.key, config.namespace])).digest('base64');
-    let entry = cache.get(id);
+    let entry = cache.get(id), renewed;
     if (!entry || entry.until < Date.now()) {
       const fresh = { found: entry?.found ?? {}, known: entry?.known, until: Date.now() + keepMs };
       fresh.loading = findTools(config, fresh).then(found => Object.assign(fresh, { found, known: true }),
         () => { fresh.until = Date.now() + retryMs; }); // Keeps what was there before.
       entry = fresh;
+      renewed = true;
       cache.delete(id);
       cache.set(id, entry);
       if (cache.size > entries) cache.delete(cache.keys().next().value);
     }
-    // What was found before serves if the new answer takes long.
-    await Promise.race([entry.loading, sleep(entry.known ? renewMs : waitMs, undefined, { ref: false })]);
+    // What was found before serves the others at once, and also the request that asks again if the answer takes long.
+    if (renewed || !entry.known) await Promise.race([entry.loading, sleep(entry.known ? 500 : waitMs, undefined, { ref: false })]);
     return entry.found;
   };
 }

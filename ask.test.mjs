@@ -482,6 +482,21 @@ test('hosted MCP offers the tools without files, for each key on its own', async
   assert.ok(!existsSync('a.csv'));
   assert.equal(api.seen.lists.length, 1, 'the list is kept between requests');
 
+  // After half a minute a request asks for it again. Others do not wait for that.
+  const { now } = Date;
+  try {
+    api.on.list = (res, url) => setTimeout(() => res.end(JSON.stringify(list(url)).replace('1,234', '5,678')), 100);
+    Date.now = () => now() + 31_000;
+    const described = async () => (await one.listTools(undefined, { cacheMode: 'refresh' })).tools[0].description;
+    const [first, other] = await Promise.all([described(), described()]);
+    assert.match(first, /5,678 rows/);
+    assert.match(other, /1,234 rows/);
+    assert.equal(api.seen.lists.length, 2);
+  } finally {
+    Date.now = now;
+    api.on.list = undefined;
+  }
+
   // An account with one namespace has its tools. With several, no single list is right.
   const account = await connect({ mode: 'account', key: 'b' });
   assert.deepEqual(await names(account), ['paint', 'mix', 'palette', 'usage']);
