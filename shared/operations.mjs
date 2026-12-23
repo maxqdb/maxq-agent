@@ -417,7 +417,7 @@ async function fallbackTopErrors(record, filterIds, compareIds, totalFilter, tot
     const samples = new Map();
     let sawTool = false;
     for (const id of ids) {
-      const rec = await record(id).catch(error => { if (error.code === 'busy') throw error; });
+      const rec = await record(id).catch(error => { if (error.code === 'busy' || error.status === 503) throw error; });
       if (!rec?.steps) continue;
       const toolSteps = rec.steps.filter(s => s.role === 'ToolResult');
       const steps = toolSteps.length ? (sawTool = true, toolSteps) : rec.steps;

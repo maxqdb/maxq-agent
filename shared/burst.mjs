@@ -113,6 +113,11 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
       const text = await response.text();
       let body;
       try { body = JSON.parse(text); } catch {}
+      // INDEXING is an answer that tells how far the server is.
+      if (status === 503 && (write || body?.code === 'INDEXING')) {
+        leave();
+        return new Response(text, response);
+      }
       line.limit = line.active - 1;
       if (probing) line.pause = Math.min(1000, line.pause * 2);
       line.probe = now + line.pause;
@@ -121,8 +126,7 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
         if (probing || !line.down) line.down++;
         // A server that is down says so itself to all who wait.
         if (line.down > 3) line.limit = Infinity;
-        // INDEXING is an answer that tells how far the server is.
-        if (write || down > 3 || line.down > 3 || body?.code === 'INDEXING') {
+        if (down > 3 || line.down > 3) {
           leave();
           return new Response(text, response);
         }
@@ -130,6 +134,8 @@ export async function fetchInTurn(url, { park = wait => wait(), seconds = 90, ..
       call.refusal = line.refusal = { status, text };
       const wait = (Number(body?.retry_after_ms ?? response.headers.get('retry-after') * 1000) || 0) * (1 + Math.random() / 4);
       if (wait > call.patience - call.waited) throw tooBusy(line.waiting.length, wait);
+      // After a 429 others may still have room. After a 503 nobody has.
+      if (status === 503) line.probe = now + Math.max(line.pause, wait);
       from = now + wait;
       leave();
     }

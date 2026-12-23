@@ -260,6 +260,34 @@ test('a server that is down says so itself, and soon', async t => {
   right(await Promise.all(Array.from({ length: 40 }, (_, i) => burst.replay(i))));
 });
 
+test('a burst waits as long as a single call for a server that comes back', async t => {
+  const server = await api(t);
+  const { replay } = await agent(t, server);
+  const back = Date.now() + 2500;
+  server.refuse = () => Date.now() < back
+    ? { status: 503, body: { code: 'CLUSTER_UNAVAILABLE', message: 'x', retry_after_ms: 1000 } } : null;
+  right(await Promise.all(Array.from({ length: 128 }, (_, i) => replay(i))));
+});
+
+test('INDEXING says nothing about how many calls the server takes', async t => {
+  const server = await api(t);
+  const { replay } = await agent(t, server);
+  server.refuse = () => ({ status: 503, body: { code: 'INDEXING', message: 'x', retry_after_ms: 1000 } });
+  for (const { error } of await Promise.all(Array.from({ length: 6 }, (_, i) => replay(i)))) assert.equal(error, 'indexing');
+  assert.equal(server.requests, 6);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  server.refuse = () => {};
+  server.work = () => held;
+  const burst = Array.from({ length: 40 }, (_, i) => replay(i));
+  await until(() => server.active > 0);
+  await sleep(500);
+  const { active } = server;
+  release();
+  right(await Promise.all(burst));
+  assert.equal(active, 40);
+});
+
 test('a call that gave up repeats what the server said', async t => {
   const server = await api(t);
   let release;
@@ -300,6 +328,9 @@ test('only waiting counts as waiting', async t => {
   const refused = await call('query', { top_errors: true, limit: 5, history: false, group_limit: 5, group_offset: 0 });
   assert.equal(refused.error, 'busy');
   assert.match(refused.message, /waited 0 s/);
+  server.refuse = it => older(it) ?? (it.route === 'record' ? { status: 503, body: { code: 'UNAVAILABLE', message: 'Down.' } } : null);
+  const down = await call('query', { top_errors: true, limit: 5, history: false, group_limit: 5, group_offset: 0 });
+  assert.deepEqual([down.error, down.detail], ['unavailable', 'Down.']);
 });
 
 test('the time for an answer starts after the wait', async t => {
@@ -419,4 +450,24 @@ test('an answer that breaks off gives its place back', async t => {
   const [broken, ...rest] = await Promise.all([0, 1, 2, 3].map(id => replay(id)));
   assert.equal(broken.ok, false);
   right(rest, 1);
+  // The same without a tool. `park` is only used when there is no place.
+  const { fetchInTurn } = await import('./shared/burst.mjs');
+  let parked = 0, release;
+  const held = new Promise(resolve => { release = resolve; });
+  const work = server.work;
+  server.work = (id, res) => id === '7' ? held : work(id, res);
+  server.most = 2;
+  const read = id => fetchInTurn(server.url + '/v1/s3/record?run_id=' + id, { headers: { authorization: 'key' },
+    park: wait => { parked++; return wait(); } }).then(response => id === 9 ? response.body.cancel() : response.text());
+  const slow = read(7);
+  await until(() => server.active === 1);
+  await Promise.all([1, 2].map(read));
+  assert.equal(parked, 1);
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(read(0));
+    await read(9);
+  }
+  assert.equal(parked, 1);
+  release();
+  await slow;
 });
