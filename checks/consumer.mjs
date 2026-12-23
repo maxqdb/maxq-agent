@@ -22,6 +22,7 @@ const server = createServer((req, res) => {
     search: { hits: [run] },
     query: { run_ids: [], count: 1 },
     record: { run, steps: [{ role: 'Assistant', tokens: [65], tool_calls: [] }] },
+    history: { part: 0 }, // No imported runs.
   };
   assert.ok(Object.hasOwn(data, route));
   res.end(JSON.stringify(data[route]));

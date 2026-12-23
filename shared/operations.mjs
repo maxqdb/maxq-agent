@@ -580,7 +580,7 @@ const everywhere = (config, ask) => async args => {
     if (!Object.keys(out).length) throw missing;
     if (names.note) out.recorded.note = [out.recorded.note, names.note].filter(Boolean).join(' ');
     if (names[0] === 'recorded' && !both) return out.recorded;
-    if (both) out.note = 'Two separate collections, each with its own count, order and pages. ' +
+    if (out.recorded && out.imported) out.note = 'Two separate collections, each with its own count, order and pages. ' +
       'To page one, pass history=false (recorded) or history=true (imported).';
     out[UNSEEN] = { parts };
     return out;

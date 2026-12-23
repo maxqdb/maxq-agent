@@ -137,7 +137,7 @@ test('both kinds: each answer stands under its name, and nothing is added up', a
     const next = await via('query', { after_id: importedRuns[1].id, limit: 2, history: true });
     assert.deepEqual(next.run_ids, importedRuns.slice(2, 4).map(r => r.id));
     const pair = await via('query', { diverge: [importedRuns[0].id, importedRuns[2].id], limit: 0 });
-    assert.deepEqual([pair.recorded, pair.imported.divergence], [undefined, 7]);
+    assert.deepEqual([pair.recorded, pair.imported.divergence, pair.note], [undefined, 7, undefined]);
     const across = await via('query', { diverge: [importedRuns[0].id, recordedRuns[2].id], limit: 0 });
     assert.equal(across.error, 'not_found');
     for (const [kind, runs] of [[undefined, recordedRuns], [true, importedRuns], [undefined, recordedRuns]])
