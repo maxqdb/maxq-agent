@@ -221,7 +221,7 @@ test('fork refuses an imported run', async t => {
   assert.equal(count('s3/record/fork'), 0);
 });
 
-const limited = { status: 429, body: { code: 'RATE_LIMITED', message: 'slow down' } };
+const broken = { status: 500, body: { code: 'OOPS', message: 'no' } };
 const none = { filter: { field: ['status', 'eq', 'Cancelled'] } };
 
 // The operations in this process, with a clock that the test moves.
@@ -257,21 +257,21 @@ test('an ID in both collections opens the recorded run, whatever was opened befo
 test('a failed lookup never hides imported runs', async t => {
   const { call, later, failures, count } = await inside(t, [], importedRuns);
   assert.equal((await call('query')).imported.count, 5);
-  // Known before, then refused.
-  failures.set('s3/import/history', limited).set('s3/runs', limited);
+  // Known before, then the lookup fails.
+  failures.set('s3/import/history', broken).set('s3/runs', broken);
   later(11_000);
   assert.equal((await call('query')).imported.count, 5);
   assert.equal((await call('search')).imported.hits.length, 5);
-  // Refused from the start: an empty answer is given only after both were asked.
+  // It fails from the start: an empty answer is given only after both were asked.
   const fresh = await local(t, [], importedRuns);
-  fresh.failures.set('s3/import/history', limited);
+  fresh.failures.set('s3/import/history', broken);
   const first = await fresh.call('query');
   assert.deepEqual([first.recorded.count, first.imported.count], [0, 5]);
   // Imported runs were found, and only the question for recorded ones is refused.
   const half = await local(t, [], importedRuns);
   half.failures.set('s3/runs', { status: 403, body: { code: 'ACCESS_DENIED', message: 'no' } });
   for (const name of ['query', 'search']) assert.ok((await half.call(name)).imported);
-  // A refused lookup is not repeated by every call.
+  // A failed lookup is not repeated by every call.
   const asked = count('s3/runs');
   for (let i = 0; i < 5; i++) await call('query');
   assert.equal(count('s3/runs'), asked);
@@ -303,7 +303,7 @@ test('one collection that fails does not take the answer of the other', async t 
     }
   }
   // Two run IDs that recorded runs do not have, and no word from the imported ones: not "not found".
-  failures.set('s3/query imported', { status: 500, body: { code: 'OOPS', message: 'no' } });
+  failures.set('s3/query imported', broken);
   assert.equal((await call('query', { diverge: importedRuns.slice(0, 2).map(r => r.id) })).error, 'oops');
 });
 
