@@ -240,7 +240,7 @@ async function findTools(config, entry) {
       if (!error.retryable) throw error;
       return sleep(300).then(get);
     }).catch(error => {
-      unsure(error.message);
+      unsure([401, 403].includes(error.status) ? 'Access was refused.' : error.message);
       throw error;
     });
     if (namespaces.length !== 1) return {};

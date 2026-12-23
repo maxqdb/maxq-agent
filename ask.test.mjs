@@ -493,7 +493,7 @@ test('hosted MCP offers the tools without files, for each key on its own', async
 
   // Without the names of the projects nobody knows which tools are right. The older ones take one, and a line says so.
   for (const [key, answer, reason] of [['f', res => refuse(res, 500, 'OOPS', 'no'), 'Check the MaxQ server'],
-    ['g', res => refuse(res, 403, 'FORBIDDEN', 'no'), 'Check the key role'], ['h', () => {}, 'takes long']]) {
+    ['g', res => refuse(res, 403, 'FORBIDDEN', 'no'), 'Access was refused'], ['h', () => {}, 'takes long']]) {
     api.on.control = answer;
     const unsure = await connect({ mode: 'account', key });
     assert.deepEqual(await names(unsure), ['stats', 'search', 'query', 'replay', 'model_input', 'usage']);

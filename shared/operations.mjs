@@ -289,7 +289,7 @@ function checkFieldName(name, inStep, issues, inGroup = false) {
   if (!name) return;
   if (/^(step\.)?apparent_failure$/.test(name)) issues.add(mayMiss('apparent_failure (a kind such as "traceback", not true or false)'));
   if (name.startsWith('step.')) {
-    if (!inGroup) issues.add(`"${name}" is only for group; in filter wrap step fields in {"step":{"all":[{"field":[...]}]}}.`);
+    if (!inGroup) issues.add(`"step.*" (${name}) is only for group; in filter wrap step fields in {"step":{"all":[{"field":[...]}]}}.`);
   } else if (name.startsWith('tag.')) {
     if (inStep) issues.add(`${name} (tag.<key> is a run field; use attr.<key> in step).`);
   } else if (name.startsWith('attr.')) {
@@ -297,7 +297,7 @@ function checkFieldName(name, inStep, issues, inGroup = false) {
   } else if (!(inStep ? STEP_FIELDS : RUN_FIELDS).has(name)) {
     issues.add(!inStep && STEP_FIELDS.has(name)
       ? `${name} is a step field; wrap it in {"step":{"all":[{"field":["${name}","eq","..."]}]}}.`
-      : `Unrecognized bare field: ${name}. Custom run tags use "tag.<key>" and step attributes use "attr.<key>".`);
+      : `Unrecognized bare field(s): ${name}. Custom run tags use "tag.<key>" and step attributes use "attr.<key>".`);
   }
 }
 
