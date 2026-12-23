@@ -20,14 +20,17 @@ const idTokens = n => n * 39 / 1.7; // A quoted UUID and its comma.
 const near = (got, want, slack = 0.05) => assert.ok(Math.abs(got - want) <= want * slack + 2, `${got} is not near ${want}`);
 
 async function setup(t, api, mode = 'read') {
-  let requests = 0;
+  let requests = 0, lookups = 0;
   const server = createServer(async (req, res) => {
     if (req.url.startsWith('/v1/s3/ask')) return res.writeHead(404).end();
-    requests++;
     let text = '';
     for await (const chunk of req) text += chunk;
     const url = new URL(req.url, 'http://api');
-    const reply = api(url.pathname.replace('/v1/', ''), text ? JSON.parse(text) : Object.fromEntries(url.searchParams));
+    const path = url.pathname.replace('/v1/', '');
+    const lookup = path === 's3/import/history'; // Whether there are imported runs. It sizes nothing.
+    if (lookup) lookups++;
+    else requests++;
+    const reply = lookup ? { part: 0 } : api(path, text ? JSON.parse(text) : Object.fromEntries(url.searchParams));
     res.writeHead(reply ? 200 : 500).end(JSON.stringify(reply ?? {}));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -43,9 +46,10 @@ async function setup(t, api, mode = 'read') {
   };
   // Both clients cut the same rows. The MCP server measures its shorter rows, so only its size is returned.
   return async (name, args = {}, { mcpOnly = false } = {}) => {
-    requests = 0;
+    requests = lookups = 0;
     const result = await client.callTool({ name, arguments: args });
     assert.equal(requests, 1, name + ' must size its reply without another request');
+    assert.ok(lookups <= 1, name + ' asks at most once whether there are imported runs');
     const data = JSON.parse(result.content[0].text);
     const left = parse(result.content.at(-1).text);
     if (!mcpOnly) {

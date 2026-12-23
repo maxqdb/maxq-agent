@@ -23,7 +23,9 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     copyFileSync(join(root, 'LICENSE'), join(dir, 'LICENSE'));
     for (const path of ['shared/ask.mjs', 'shared/discovery.mjs', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
-      copyFileSync(join(root, path), join(dir, path));
+      const text = readFileSync(join(root, path), 'utf8');
+      // Comments stay in the repository.
+      writeFileSync(join(dir, path), path.endsWith('.mjs') ? text.replace(/^ *\/\/.*\n/gm, '') : text);
     }
     execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', dist], { cwd: dir, stdio: 'inherit' });
   } finally {

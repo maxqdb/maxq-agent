@@ -29,6 +29,14 @@ Hosted MCP for a whole account takes a `namespace` on every call. Pass a known o
 
 `text` finds literal, case-sensitive text inside one step. When `missing_text_steps` is high, zero text matches are not evidence of absence.
 
+### Imported runs
+
+A namespace holds recorded runs, imported runs (a history loaded with the SDK), or both; `stats` counts them together. `search` and `query` answer for imported runs under `imported`, next to `recorded` if there are both. Report the two separately. If one of them has an `error` instead of an answer, say that it is missing.
+
+`history: true` asks only for imported runs and `false` only for recorded ones. Pass it to page one kind, to save a request, or if `search` is slow: with filters it reads every imported run each time, where `query` uses an index.
+
+`replay` and `model_input` open the recorded run or, if there is none with that ID, the imported one, marked `imported: true`. Pass `history: true` for an ID from `imported`.
+
 ## Fork
 
 Fork only when the user asks, with an unambiguous parent and step. The child shares the parent through that zero-based step. Pass `confirm: true` and report the child ID. If the outcome is uncertain, retry with the same `child_run_id`. ATIF runs fork by session through the Python SDK.
