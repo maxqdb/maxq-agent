@@ -46,11 +46,11 @@ Restart the client. Clients with MCP Skills load `skill://maxq/SKILL.md`. Others
 
 ## Tools by profile
 
-A current server describes its own read-only tools, among them `sql`. They replace the read tools below, unless `MAXQ_ALL_TOOLS=1` is set. Until the server has described them, they have short descriptions from this package.
+Some servers describe read-only tools of their own, among them `sql`. They replace the read tools below, but do not show runs ingested as token batches, or text stored only as tokens. `MAXQ_ALL_TOOLS=1` shows both sets.
 
 `save_to` writes all rows of a result to a file in the folder where the MCP server runs. It never replaces a file that it did not write itself.
 
-| Profile | Tools with an older server |
+| Profile | Tools with other servers |
 | --- | --- |
 | Read | `stats`, `search`, `query`, `replay`, `model_input` |
 | Write | All read tools plus `fork` |
@@ -62,4 +62,4 @@ Results end with `tokens remaining: X`, the estimated tokens left out of that an
 
 Calls above your plan's limits wait up to 45 s for their turn before they fail with `busy`.
 
-Errors of the older tools include a `hint` and a `retryable` flag. Never retry `fork` automatically. If its outcome is uncertain, check the child ID and reuse its `child_run_id` to retry.
+Never retry `fork` automatically. If its outcome is uncertain, reuse the `child_run_id` to retry.

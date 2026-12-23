@@ -22,13 +22,15 @@ See [Local MCP setup](mcp/README.md).
 
 ## Two sets of tools
 
-A current MaxQ server describes its own read-only tools, among them `sql`, and answers with finished text. The clients show these tools as the server describes them and leave out the older read tools, because a short list is quicker to choose from. Set `MAXQ_ALL_TOOLS=1` for the local MCP server to have both. `fork` and `usage` stay.
+Some MaxQ servers describe read-only tools of their own, among them `sql`, and answer with finished text. The clients show these tools as the server describes them and leave out the older read tools, because a short list is quicker to choose from. Set `MAXQ_ALL_TOOLS=1` for the local MCP server to have both. `fork` and `usage` stay.
 
-With an older server, and for a hosted connection to an account with several projects, you get `stats`, `search`, `query`, `replay` and `model_input` as before.
+The server's own tools do not show runs that were ingested as token batches, or text that was stored only as tokens. The older tools and `maxq-agent` read both.
+
+With other servers, and for a hosted connection to an account with several projects, you get `stats`, `search`, `query`, `replay` and `model_input` as before.
 
 ## CLI
 
-Use `@maxqdb/cli` to ask the server's own tools with `maxq`:
+If your server has tools of its own, use them from `@maxqdb/cli` with `maxq`:
 
 ```sh
 maxq help

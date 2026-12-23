@@ -1,5 +1,5 @@
-// Tools that the server describes and answers in finished text. It alone knows their names, parameters and wording,
-// except for save_to, which asks the client to write all rows to a file.
+// Tools that the server describes and answers in finished text. It alone knows their names, parameters and wording.
+// There are two exceptions: save_to, which asks the client to write all rows to a file, and the four tools of preparing().
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -19,6 +19,8 @@ async function whole(response, slot) {
 
 async function problem(response, slot) {
   const text = await readBody(response, slot);
+  if (response.status === 404) return fail('This server does not have this tool.', {
+    code: 'unsupported', status: 404, next: 'Ask for the list of tools again.' });
   try {
     const { code, message, retry_after_ms } = JSON.parse(text);
     if (message && ['INVALID_INPUT', 'LIMIT_REACHED'].includes(code)) return said(message);

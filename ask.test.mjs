@@ -1,4 +1,5 @@
-// The tools that a server describes itself, over a stub that invents them. So nothing here can come from the client.
+// The tools that a server describes itself, over a stub that invents them. So nothing here can come from the client,
+// except for the four tools that serve until the list is there.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -44,11 +45,12 @@ async function stub(t, on = {}) {
     let body = '';
     for await (const chunk of req) body += chunk;
     if (url.pathname === '/v1/control/namespaces')
-      return res.end(JSON.stringify({ namespaces: (on.namespaces ?? ['only']).map(namespace => ({ namespace })) }));
+      return on.control ? on.control(res) : res.end(JSON.stringify({ namespaces: (on.namespaces ?? ['only']).map(namespace => ({ namespace })) }));
     if (url.pathname === '/v1/s3/ask') {
       seen.lists.push(url.search);
       return on.list ? on.list(res, url) : res.end(JSON.stringify(list(url)));
     }
+    if (on.others && !url.pathname.startsWith('/v1/s3/ask/')) return on.others(res, url);
     if (!url.pathname.startsWith('/v1/s3/ask/')) return res.end(JSON.stringify({ namespace: 'sample', run_count: 1 }));
     const call = { tool: url.pathname.split('/').pop(), search: url.search, accept: req.headers.accept, args: JSON.parse(body) };
     seen.calls.push(call);
@@ -62,10 +64,10 @@ async function stub(t, on = {}) {
   return { on, seen, cwd, env };
 }
 
-async function mcp(t, { cwd, env }, more = {}) {
+async function mcp(t, { cwd, env, profile = 'env' }, more = {}) {
   const changes = [];
   const client = new Client({ name: 'test', version: '1' }, { listChanged: { tools: { onChanged: (_, tools) => changes.push(tools) } } });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), 'env'],
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(root, 'mcp/mcp.mjs'), profile],
     cwd, env: { ...env, ...more } }));
   t.after(() => client.close());
   return { client, changes, call: (name, args = {}) => client.callTool({ name, arguments: args }),
@@ -253,6 +255,64 @@ test('a refused or slow list never brings the older tools', async t => {
   assert.equal((await older.call('stats')).structuredContent.run_count, 1);
 });
 
+test('a key that works again brings the right tools', async t => {
+  // A profile, because only its key can change during a session.
+  const start = async list => {
+    const api = await stub(t, { list: res => refuse(res, 401, 'UNAUTHENTICATED', 'no') });
+    const dir = join(api.cwd, '.config', 'maxq'), { MAXQ_URL: url, PATH, HOME } = api.env;
+    const save = key => writeFileSync(join(dir, 'lab.json'), JSON.stringify({ mode: 'read', url, key, namespace: 'sample' }), { mode: 0o600 });
+    mkdirSync(dir, { recursive: true });
+    save('old');
+    const session = await mcp(t, { cwd: api.cwd, env: { PATH, HOME }, profile: 'lab' });
+    assert.deepEqual(await session.names(), early);
+    await new Promise(done => setTimeout(done, 1100));
+    save('new');
+    api.on.list = list;
+    return { ...session, api };
+  };
+  const without = await start(res => refuse(res, 404, 'NOT_ENABLED', 'Not switched on.'));
+  without.api.on.call = res => refuse(res, 404, 'NOT_ENABLED', 'Not switched on.');
+  const lost = JSON.parse((await without.call('sql', { query: 'SELECT 1' })).content[0].text);
+  assert.equal(lost.error, 'unsupported');
+  assert.match(lost.hint, /list of tools again/);
+  await until(() => without.changes.length);
+  assert.deepEqual(await without.names(), ['stats', 'search', 'query', 'replay', 'model_input']);
+  assert.equal((await without.call('stats')).structuredContent.run_count, 1);
+  const own = await start((res, url) => res.end(JSON.stringify(list(url))));
+  await own.call('sql', { query: 'SELECT 1' });
+  await until(() => own.changes.length);
+  assert.deepEqual(await own.names(), ['paint', 'mix', 'palette']);
+});
+
+test('the tools describe runs that were imported after the start', async t => {
+  let text = 'Nothing yet.';
+  const api = await stub(t, { list: (res, url) => {
+    const own = list(url);
+    own.tools[0].description = text;
+    res.end(JSON.stringify(own));
+  } });
+  const { client, changes, call } = await mcp(t, api);
+  const shown = async () => (await client.listTools(undefined, { cacheMode: 'refresh' })).tools[0].description;
+  assert.equal(await shown(), text);
+  text = 'Runs.';
+  assert.equal(await shown(), 'Nothing yet.');
+  assert.equal(api.seen.lists.length, 1, 'a new list is not asked for each time');
+  await new Promise(done => setTimeout(done, 10_100));
+  // A client that asks gets the new list at once.
+  assert.equal(await shown(), 'Runs.');
+  text = 'More runs.';
+  await new Promise(done => setTimeout(done, 10_500));
+  // After a change it takes longer until the next one, because each costs the agent its prompt cache.
+  await call('palette');
+  assert.equal(await shown(), 'Runs.');
+  await new Promise(done => setTimeout(done, 10_000));
+  const before = changes.length;
+  // So does an answer of the tools.
+  await call('palette');
+  await until(() => changes.length > before);
+  assert.equal(changes.at(-1)[0].description, 'More runs.');
+});
+
 test('connect, the guide and the inputs name the tools that are there', async t => {
   const api = await stub(t);
   const { client } = await mcp(t, api);
@@ -260,7 +320,7 @@ test('connect, the guide and the inputs name the tools that are there', async t 
   assert.match(await guide(client), /^Tools: paint, mix, palette\.$/m);
   const inputs = await guide(client, 'maxq://operations');
   assert.match(inputs, /^## paint\n[^]*- `colour` \(string, required\) The colour\./m);
-  for (const text of [await guide(client), inputs]) assert.doesNotMatch(text, /stats|model_input|older server/);
+  for (const text of [await guide(client), inputs]) assert.doesNotMatch(text, /stats|model_input|other server/);
   assert.match(await guide(client), /^## Fork$/m);
   const connect = async (name, mode = 'read') => {
     const { stdout, stderr } = await run(api, 'cli/cli.mjs', 'connect', name, api.env.MAXQ_URL, mode, 'sample');
@@ -430,6 +490,20 @@ test('hosted MCP offers the tools without files, for each key on its own', async
   assert.equal(api.seen.calls.at(-1).search, '?prefix=only');
   api.on.namespaces = ['x', 'y'];
   assert.equal((await names(await connect({ mode: 'account', key: 'c' })))[0], 'stats');
+
+  // Without the names of the projects nobody knows which tools are right. The older ones take one, and a line says so.
+  for (const [key, answer, reason] of [['f', res => refuse(res, 500, 'OOPS', 'no'), 'Check the MaxQ server'],
+    ['g', res => refuse(res, 403, 'FORBIDDEN', 'no'), 'Check the key role'], ['h', () => {}, 'takes long']]) {
+    api.on.control = answer;
+    const unsure = await connect({ mode: 'account', key });
+    assert.deepEqual(await names(unsure), ['stats', 'search', 'query', 'replay', 'model_input', 'usage']);
+    assert.match(unsure.getInstructions(), new RegExp(`could not list the projects yet.*${reason}.*list of tools again`));
+  }
+  // One refusal is not the end.
+  let refusals = 1;
+  api.on.control = res => refusals-- > 0 ? refuse(res, 500, 'OOPS', 'no') : res.end('{"namespaces":[{"namespace":"only"}]}');
+  assert.deepEqual(await names(await connect({ mode: 'account', key: 'i' })), ['paint', 'mix', 'palette', 'usage']);
+  api.on.control = undefined;
 
   // While the server refuses or is slow, tools that the package knows. After a 404, the older ones.
   api.on.namespaces = undefined;

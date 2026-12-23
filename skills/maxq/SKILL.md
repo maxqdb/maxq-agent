@@ -11,11 +11,13 @@ Read the steps before attributing a failure. Group statistics describe associati
 
 ## With the server's own tools
 
-If your MaxQ tools include `sql`, use them. Their descriptions come from the server and are complete, so this guide adds nothing to them. In a shell, run `maxq help` once, then for example `maxq sql "SELECT ..."` and `maxq sql "SELECT ..." --save-to runs.csv`. If `maxq` answers `unsupported`, the server is older.
+If your MaxQ tools include `sql`, use them as they describe themselves. In a shell, run `maxq help` once, then for example `maxq sql "SELECT ..." --save-to runs.csv`. If `maxq` answers `unsupported`, the server does not have them.
 
 An error says what would have been right: correct the call. If runs are still being prepared, wait a moment and send the same call again.
 
-## With an older server
+Runs ingested as token batches, and text stored only as tokens, are missing here. `maxq-agent` reads both, and so does local MCP with `MAXQ_ALL_TOOLS=1`.
+
+## With other servers
 
 Use the MCP tools `stats`, `search`, `query`, `replay` and `model_input`, or `maxq-agent PROFILE OPERATION 'JSON'`. Their descriptions, or `maxq-agent PROFILE schema`, list every field. Skip `stats` unless asked for storage or dedup. `search` pages with `offset` set to `next_offset` until `null`. `replay` counts steps from zero and `model_input` ATIF steps from one. On long runs pass `failed_only: true` to `replay` first.
 

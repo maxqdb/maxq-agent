@@ -229,7 +229,20 @@ const outside = (config, limit) => ({ ...config, reads: () => ({ read: response 
 async function findTools(config, entry) {
   let { namespace } = config;
   if (!namespace) {
-    const { namespaces } = await request(outside(config, hostedLimits.responseBytes), 'control/namespaces');
+    // The older tools work for any number of projects. They serve until it is known, with a line that says so.
+    const unsure = reason => {
+      if (!entry.known) entry.found = { note: `MaxQ could not list the projects yet: ${reason} ` +
+        'So these are the tools for several projects. A single project may have others: ask for the list of tools again later.' };
+    };
+    unsure('It takes long.');
+    const get = () => request(outside(config, hostedLimits.responseBytes), 'control/namespaces');
+    const { namespaces } = await get().catch(error => {
+      if (!error.retryable) throw error;
+      return sleep(300).then(get);
+    }).catch(error => {
+      unsure(error.message);
+      throw error;
+    });
     if (namespaces.length !== 1) return {};
     ({ namespace } = namespaces[0]);
   }
@@ -241,7 +254,7 @@ async function findTools(config, entry) {
 
 // Every request builds its own MCP server, so the list is kept for a while. It describes stored data, so the entry
 // belongs to the API key and never to the name of the namespace alone.
-function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2000 } = {}) {
+function toolCache({ entries = 500, keepMs = 30_000, retryMs = 5000, waitMs = 2000, renewMs = 500 } = {}) {
   const cache = new Map();
   return async config => {
     const id = createHash('sha256').update(JSON.stringify([config.url, config.key, config.namespace])).digest('base64');
@@ -255,8 +268,8 @@ function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2
       cache.set(id, entry);
       if (cache.size > entries) cache.delete(cache.keys().next().value);
     }
-    // What was found before serves until the new answer is there.
-    if (!entry.known) await Promise.race([entry.loading, sleep(waitMs, undefined, { ref: false })]);
+    // What was found before serves if the new answer takes long.
+    await Promise.race([entry.loading, sleep(entry.known ? renewMs : waitMs, undefined, { ref: false })]);
     return entry.found;
   };
 }
@@ -274,7 +287,7 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer, 
   const offered = toolCache();
   return createMcpHandler(async ctx => {
     const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
-    const { ask, namespace } = await offered(config);
+    const { ask, namespace, note } = await offered(config);
     // Count per user connection. Several users may share one OAuth client registration.
     const admit = () => gate(ctx.authInfo?.extra?.grant);
     return createMcpServer(config, undefined, {
@@ -285,7 +298,7 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer, 
       readsStore: { run: (slot, work) => slot.run(work) },
       ask,
       askConfig: { ...config, namespace },
-      ...(config.mode === 'account' ? { customTools: accountTools(config), about: accountAbout } : {}),
+      ...(config.mode === 'account' ? { customTools: accountTools(config), about: [...accountAbout, ...(note ? [note] : [])] } : {}),
       instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,
     });
   });

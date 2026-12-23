@@ -19,6 +19,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const CACHE_TTL_MS = 300_000;
+// The server's tools describe what is recorded, so their list is soon out of date.
+const LIST_TTL_MS = 10_000;
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const forkConfirmSchema = z.object({
   approve: z.boolean().default(true).describe('Approve creating this child branch.'),
@@ -162,7 +164,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       ...(skills ? { extensions: [skills] } : {}),
       cacheHints: {
         'server/discover': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
-        'tools/list': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
+        'tools/list': { ttlMs: ask ? LIST_TTL_MS : CACHE_TTL_MS, cacheScope: 'private' },
         'resources/list': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
         'resources/read': { ttlMs: CACHE_TTL_MS, cacheScope: 'private' },
       },
@@ -199,7 +201,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
   // Without the part about the tools that the server's own ones replace.
   const guide = () => {
     const text = read('../skills/maxq/SKILL.md');
-    return !ask ? text : text.replace(/(own tools\n\n)([^]*?)## With an older[^]*?(?=## Fork)/,
+    return !ask ? text : text.replace(/(own tools\n\n)([^]*?)## With other[^]*?(?=## Fork)/,
       (_, title, own) => `${title}Tools: ${toolNames(tools, ask).join(', ')}.\n\n${own}`);
   };
   const uri = 'maxq://guide';
@@ -317,12 +319,15 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
   // that does not ask for the new one.
   server.offer = next => {
     ask = next;
-    const own = next?.tools ?? [], beside = kept(tools, next);
-    server.server.setRequestHandler('tools/list', () => ({ tools: [
-      ...own.map(tool => ({ ...tool, annotations: annotations() })),
-      ...Object.entries(schemas(beside)).map(([name, { input }]) => ({ name, ...shown(beside[name]), inputSchema: input })),
-    ] }));
-    for (const tool of own) {
+    server.server.setRequestHandler('tools/list', async () => {
+      if (onAnswer) await Promise.race([onAnswer(), sleep(1000, undefined, { ref: false })]);
+      const beside = kept(tools, ask);
+      return { tools: [
+        ...(ask?.tools ?? []).map(tool => ({ ...tool, annotations: annotations() })),
+        ...Object.entries(schemas(beside)).map(([name, { input }]) => ({ name, ...shown(beside[name]), inputSchema: input })),
+      ] };
+    });
+    for (const tool of next?.tools ?? []) {
       const known = latest.has(tool.name);
       latest.set(tool.name, tool);
       if (known) continue;
@@ -338,9 +343,8 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
           onAnswer?.();
           return { content: [{ type: 'text', text }] };
         } catch (error) {
-          if (!error.said) return refusal(tool.name, error);
           onAnswer?.(error.retryAfter);
-          return finish(error.message, remaining());
+          return error.said ? finish(error.message, remaining()) : refusal(tool.name, error);
         }
       });
     }
@@ -356,7 +360,7 @@ const START_MS = 5000;
 
 export async function serve(config, reload) {
   // Undefined until the server has answered, null if it has no tools of its own.
-  let list = config.mode === 'audit' ? null : undefined, reason, server, timer, asked, answered;
+  let list = config.mode === 'audit' ? null : undefined, reason, server, timer, asked, answered, keep = LIST_TTL_MS;
   const first = new Promise(done => { answered = done; });
   // New columns or values matter, other counts and times do not: a new list costs the agent its prompt cache.
   const shape = list => JSON.stringify(list ?? null).replace(/[\d,]+/g, '');
@@ -364,7 +368,9 @@ export async function serve(config, reload) {
     asked = Infinity; // One at a time.
     try {
       const next = await forOthers(() => listTools(config, true));
-      if (list === undefined || next && shape(next) !== shape(list)) server?.offer(next);
+      const changed = next && shape(next) !== shape(list);
+      if (list === undefined || changed) server?.offer(next);
+      if (list && changed) keep = Math.min(keep * 2, CACHE_TTL_MS);
       list = next ?? list ?? null;
     } catch (error) {
       reason = error.message;
@@ -375,9 +381,10 @@ export async function serve(config, reload) {
   function again(pause) {
     timer ??= setTimeout(() => { timer = undefined; refresh(Math.min(pause * 2, 60_000)); }, pause).unref();
   }
+  // After an answer or an error of the server's tools, and when the client asks for the list.
   function onAnswer(retryAfter) {
     if (retryAfter) again(retryAfter);
-    else if (Date.now() - asked > (list ? CACHE_TTL_MS : 1000)) refresh();
+    else if (Date.now() - asked > (list === undefined ? 1000 : keep)) return refresh();
   }
   if (list === undefined) refresh();
   const skills = await loadBundledSkills();

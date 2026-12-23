@@ -12,7 +12,7 @@ npm run build -- cli
 npm install -g --ignore-scripts ./dist/maxqdb-cli-0.2.0.tgz
 ```
 
-This installs two commands. `maxq` asks the tools that a current server describes itself. `maxq-agent` manages profiles and has operations that work with every server.
+This installs two commands. `maxq` asks the tools that some servers describe themselves. `maxq-agent` manages profiles and has operations that work with every server.
 
 ## Connect
 
@@ -36,7 +36,7 @@ The commands, their flags and their help come from the server. The first require
 
 `maxq` uses the profile in `MAXQ_PROFILE`, else the `MAXQ_URL` variables described below, else your only saved profile. `maxq-agent lab sql "SELECT 1"` does the same for a named profile.
 
-With an older server `maxq` says that it has no such commands. Use the operations below.
+If the server has no such tools, `maxq` says so. Use the operations below. They also read runs ingested as token batches and text stored only as tokens, which the server's own tools do not show.
 
 ## Find a failed run
 

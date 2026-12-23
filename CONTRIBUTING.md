@@ -15,7 +15,7 @@ npm test
 npm run build
 ```
 
-The server describes its own tools (`shared/ask.mjs`). Never copy their names, parameters or texts into this repository. The tests use invented ones.
+The server describes its own tools (`shared/ask.mjs`). Do not copy their names, parameters or texts into this repository. The tests use invented ones. The one exception is `preparing()`: four tools with short descriptions of their own, which a client gets until the server has sent its list. Keep their names and parameters in step with the server.
 
 When you have a local `maxq-server` binary available, run the end-to-end server contract:
 

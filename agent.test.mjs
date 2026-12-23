@@ -12,6 +12,7 @@ import { reference } from './shared/discovery.mjs';
 import { operations } from './shared/operations.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
@@ -116,24 +117,29 @@ for (const [mode, names] of Object.entries(expected)) {
   });
 }
 
-test('runs without an outcome and failures that only the text shows can be asked for', async t => {
+test('a count of 0 says what this server may not know', async t => {
   const bodies = [];
   const server = createServer(async (req, res) => {
     let text = '';
     for await (const chunk of req) text += chunk;
     bodies.push(text && JSON.parse(text));
-    res.end(JSON.stringify({ hits: [], count: 0, run_ids: [], groups: [], part: 0 }));
+    res.end(JSON.stringify({ hits: [], count: 0, other_count: 0, run_ids: [], groups: [], part: 0 }));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   const { search, query } = operations({ url: 'http://127.0.0.1:' + server.address().port, key: 'k', mode: 'read', namespace: 'sample' });
-  await search.call(search.schema.parse({ status: 'unknown', history: false }));
-  assert.equal(bodies[0].status, 'Unknown');
-  const filter = { all: [{ field: ['status', 'eq', 'unknown'] }, { step: { field: ['apparent_failure', 'eq', true] } }] };
-  const { hint } = await query.call(query.schema.parse({ filter, history: false }));
-  assert.equal(hint, undefined);
-  assert.equal(bodies[1].query.filter.all[0].field[2], 'Unknown');
-  assert.match(query.description, /Cancelled,Unknown\).*apparent_failure/);
+  // Servers refuse this status in a search, so its schema does not offer it.
+  assert.throws(() => search.schema.parse({ status: 'unknown' }), /Running.*Succeeded.*Failed.*Cancelled/s);
+  for (const tool of [search, query])
+    assert.doesNotMatch(tool.description + JSON.stringify(z.toJSONSchema(tool.schema, { io: 'input' })), /Unknown|apparent_failure/);
+  const hint = async args => (await query.call(query.schema.parse({ ...args, history: false }))).hint;
+  assert.match(await hint({ filter: { field: ['status', 'eq', 'unknown'] } }), /may not know status Unknown.*0 proves nothing/);
+  assert.equal(bodies[0].query.filter.field[2], 'Unknown');
+  const step = { step: { field: ['apparent_failure', 'eq', true] } };
+  assert.match(await hint({ filter: step }), /may not know apparent_failure.*traceback.*0 proves nothing/);
+  assert.match(await hint({ filter: { field: ['status', 'eq', 'Failed'] }, compare: step, group: 'step.apparent_failure' }),
+    /In compare: .*may not know.*In group.*may not know/);
+  assert.equal(await hint({ filter: { field: ['status', 'eq', 'canceled'] } }), undefined);
 });
 
 test('the CLI explains itself without a profile', () => {
