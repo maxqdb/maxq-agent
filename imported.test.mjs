@@ -289,13 +289,13 @@ test('without a lookup and with nothing imported the answer stays flat', async t
 test('one collection that fails does not take the answer of the other', async t => {
   const { raw, call, cli, failures } = await local(t, recordedRuns, importedRuns);
   for (const [name, path, size] of [['query', 's3/query', part => part.count], ['search', 's3/record/search', part => part.hits?.length]]) {
-    for (const [bad, good, runs] of [['imported', 'recorded', 3], ['recorded', 'imported', 5]]) {
-      failures.set(`${path} ${bad}`, limited);
+    for (const [bad, good, runs, status] of [['imported', 'recorded', 3, 403], ['recorded', 'imported', 5, 500]]) {
+      failures.set(`${path} ${bad}`, { status, body: { code: 'OOPS', message: 'no' } });
       for (const via of [call, cli]) {
         const answer = await via(name);
         assert.equal(size(answer[good]), runs);
         const { error, retryable, next } = answer[bad];
-        assert.deepEqual([error, retryable, next], ['rate_limited', true, `Pass history=${bad === 'imported'} to ask these runs alone.`]);
+        assert.deepEqual([error, retryable, next], ['oops', status === 500, `Pass history=${bad === 'imported'} to ask these runs alone.`]);
         assert.match(answer.note, /Incomplete/);
       }
       assert.match((await raw(name)).content.at(-1).text, /\+$/);
@@ -305,6 +305,18 @@ test('one collection that fails does not take the answer of the other', async t 
   // Two run IDs that recorded runs do not have, and no word from the imported ones: not "not found".
   failures.set('s3/query imported', limited);
   assert.equal((await call('query', { diverge: importedRuns.slice(0, 2).map(r => r.id) })).error, 'rate_limited');
+});
+
+test('with two questions for one call, a side that is refused for its pace is asked again', async t => {
+  const { call, failures, count } = await local(t, recordedRuns, importedRuns);
+  await call('query');
+  for (const side of ['recorded', 'imported']) {
+    failures.set('s3/query ' + side, limited);
+    setTimeout(() => failures.clear(), 200);
+    const answer = await call('query');
+    assert.deepEqual([answer.recorded.count, answer.imported.count], [3, 5]);
+  }
+  assert.ok(count('s3/query') <= 16, String(count('s3/query')));
 });
 
 test('slow imported runs or a slow lookup do not hold up recorded runs', async t => {

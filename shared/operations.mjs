@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
@@ -527,17 +528,28 @@ function knowledge({ url, key, namespace }) {
   return known.get(id);
 }
 
+// These requests are more than the caller asked for, so together they may come too fast. The server then wants a pause
+// of some milliseconds.
+async function patiently(work, tries = 0) {
+  try { return await work(); }
+  catch (error) {
+    if (error.status !== 429 || tries > 4) throw error;
+  }
+  await sleep(50 * 2 ** tries * (1 + Math.random()));
+  return patiently(work, tries + 1);
+}
+
 // The collections of a namespace that hold runs. All calls share one lookup: one small request, or two for the first
 // one that finds imported runs. It is final if both collections hold runs. Otherwise it is repeated if it began before
 // `since`, so that a later import is noticed.
 async function collections(config, since = Date.now() - 10_000) {
   const state = knowledge(config);
   // It serves other calls too, so it does not count as a read of this one.
-  const get = path => request({ ...config, reads: undefined }, path, { query: { prefix: config.namespace, limit: 1 }, seconds: 3 })
-    .catch(error => {
-      if (error.status !== 404) throw error;
-      return {};
-    });
+  const get = path => patiently(() => request({ ...config, reads: undefined }, path,
+    { query: { prefix: config.namespace, limit: 1 }, seconds: 3 })).catch(error => {
+    if (error.status !== 404) throw error;
+    return {};
+  });
   const look = async () => {
     if (state.at === Infinity) return;
     try {
@@ -573,7 +585,8 @@ const everywhere = (config, ask) => async args => {
     let found, failed, missing;
     const add = async (name, seconds) => {
       try {
-        const part = out[name] = await ask({ ...args, history: name === 'imported' }, seconds);
+        const work = () => ask({ ...args, history: name === 'imported' }, seconds);
+        const part = out[name] = await (both || unsure ? patiently(work) : work());
         parts[name] = part[UNSEEN];
         found = Math.max(found ?? 0, part.count || part.hits?.length || 0);
       } catch (error) {
