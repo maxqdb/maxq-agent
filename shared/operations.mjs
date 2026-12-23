@@ -802,7 +802,6 @@ export function operations(config) {
               if (hit) derivedErrorLines.set(i, hit);
             }
           }
-          const priorityFail = [...new Set([...failedIndices, ...pairedResultIndices, ...derivedErrorLines.keys()])].sort((a, b) => a - b);
           const pickHeadTail = (arr, cap) => {
             if (arr.length <= cap) return arr;
             const head = Math.floor(cap / 2);
@@ -810,36 +809,21 @@ export function operations(config) {
             return [...arr.slice(0, head), ...arr.slice(arr.length - tail)];
           };
 
-          let selectedIndices;
-          let eligibleSteps = totalSteps;
+          const last = totalSteps - 1;
+          const isPriority = i => failedIndices.has(i) || pairedResultIndices.has(i) || derivedErrorLines.has(i);
+          const eligible = [...views.keys()].filter(i => i >= (start_step ?? 0) && i <= (end_step ?? last) &&
+            (!failed_only || isPriority(i) || i === last));
+          let selectedIndices = eligible;
           if (start_step !== undefined || end_step !== undefined) {
-            const lo = Math.min(start_step ?? 0, totalSteps);
-            const hi = Math.min(end_step ?? (totalSteps - 1), totalSteps - 1);
-            const range = [];
-            for (let i = lo; i <= hi; i++) {
-              if (!failed_only || failedIndices.has(i) || pairedResultIndices.has(i) || derivedErrorLines.has(i) || i === totalSteps - 1) range.push(i);
-            }
-            selectedIndices = range.slice(0, 200);
-            eligibleSteps = range.length;
-          } else if (failed_only) {
-            const eligible = [...new Set([...priorityFail, ...(totalSteps ? [totalSteps - 1] : [])])].sort((a, b) => a - b);
-            eligibleSteps = eligible.length;
-            if (eligible.length > 200) {
-              const withoutFinal = eligible.filter(i => i !== totalSteps - 1);
-              selectedIndices = [...pickHeadTail(withoutFinal, 199), totalSteps - 1].sort((a, b) => a - b);
-            } else {
-              selectedIndices = eligible;
-            }
-          } else if (totalSteps > 200) {
-            const reserved = new Set();
-            for (let i = 0; i < Math.min(10, totalSteps); i++) reserved.add(i);
-            for (let i = Math.max(0, totalSteps - 20); i < totalSteps; i++) reserved.add(i);
-            const failRemaining = priorityFail.filter(i => !reserved.has(i));
-            for (const idx of pickHeadTail(failRemaining, Math.max(0, 200 - reserved.size))) reserved.add(idx);
-            for (let i = 0; i < totalSteps && reserved.size < 200; i++) reserved.add(i);
+            selectedIndices = eligible.slice(0, 200);
+          } else if (eligible.length > 200 && failed_only) {
+            selectedIndices = [...pickHeadTail(eligible.slice(0, -1), 199), last];
+          } else if (eligible.length > 200) {
+            const reserved = new Set([...eligible.slice(0, 10), ...eligible.slice(-20)]);
+            const rest = eligible.filter(i => isPriority(i) && !reserved.has(i));
+            for (const i of pickHeadTail(rest, 200 - reserved.size)) reserved.add(i);
+            for (const i of eligible) if (reserved.size < 200) reserved.add(i);
             selectedIndices = [...reserved].sort((a, b) => a - b);
-          } else {
-            selectedIndices = views.map((_, i) => i);
           }
 
           const entries = selectedIndices.map(idx => {
@@ -891,8 +875,8 @@ export function operations(config) {
             total_failed_steps: failedIndices.size || undefined,
             ...(failed_only && failedIndices.size === 0 ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
             steps: entries.map(x => x.entry),
-            steps_truncated: eligibleSteps > entries.length,
-            [UNSEEN]: { rows: { steps: eligibleSteps } },
+            steps_truncated: eligible.length > entries.length,
+            [UNSEEN]: { rows: { steps: eligible.length } },
             hint: replayHint,
           };
         }
