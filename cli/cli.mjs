@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { reference, schemas } from '../shared/discovery.mjs';
 import { ask } from './ask.mjs';
 import { scripts, suggestions } from './completion.mjs';
+import { oneCall } from '../shared/burst.mjs';
 import { UNSEEN, operations, remaining } from '../shared/operations.mjs';
 import { profiles, run } from '../shared/profile.mjs';
 
@@ -68,7 +69,7 @@ await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (con
   let parsed;
   try { parsed = tool.schema.parse(input); }
   catch (error) { throw Object.assign(error, { validFields: Object.keys(tool.schema.shape) }); }
-  const result = await tool.call(parsed);
+  const result = await oneCall(() => tool.call(parsed));
   line = remaining(result, result[UNSEEN]);
   return result;
 }, undefined, {

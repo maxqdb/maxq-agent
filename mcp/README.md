@@ -60,4 +60,6 @@ Profiles store keys in plaintext in `~/.config/maxq` with owner-only permissions
 
 Results end with `tokens remaining: X`, the estimated tokens left out of that answer (`0` = complete, `+` = at least). It is not the agent's own budget. The older tools keep pure JSON in the first text block.
 
+Calls above your plan's limits wait up to 45 s for their turn before they fail with `busy`.
+
 Errors of the older tools include a `hint` and a `retryable` flag. Never retry `fork` automatically. If its outcome is uncertain, check the child ID and reuse its `child_run_id` to retry.

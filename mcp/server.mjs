@@ -11,8 +11,9 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
 import { callTool, listTools } from '../shared/ask.mjs';
+import { oneCall } from '../shared/burst.mjs';
 import { reference, schemas } from '../shared/discovery.mjs';
-import { UNSEEN, operations, fail, failure, remaining, sanitizeText } from '../shared/operations.mjs';
+import { UNSEEN, operations, failure, remaining, sanitizeText } from '../shared/operations.mjs';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -211,7 +212,7 @@ const replaced = ['stats', 'search', 'query', 'replay', 'model_input'];
 
 // `ask` is what the server offers for askConfig, a read scope with one namespace.
 export function createMcpServer(config, reload, { hosted = false, skills, admit, readsStore, customTools, instrumentServer,
-  ask, askConfig = config, onAnswer } = {}) {
+  ask, askConfig = config, onAnswer, patience } = {}) {
   const tools = customTools ?? operations(config);
   const { version } = JSON.parse(read('../package.json'));
   const server = new McpServer(
@@ -231,14 +232,11 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
   instrumentServer?.(server);
   server.createToolError = message => finish(message, remaining()); // Invalid arguments
   // Hosted calls share a fixed number of slots.
-  async function admitted(work) {
-    const slot = admit?.();
-    if (admit && !slot) throw fail('MaxQ is handling too many tool calls right now.', {
-      code: 'busy', retryable: true, next: 'Retry in a few seconds.',
-    });
+  const admitted = (ctx, work) => oneCall(async () => {
+    const slot = await admit?.();
     try { return await (slot && readsStore ? readsStore.run(slot, work) : work()); }
     finally { slot?.release(); }
-  }
+  }, ctx.mcpReq.signal, patience);
   function renewKey() {
     if (!reload) return;
     const current = reload();
@@ -296,7 +294,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
         description: 'Compact run summary and step outline for a trajectory run ID (equivalent to replay without step).',
         mimeType: 'application/json',
       },
-      (resourceUri, variables) => admitted(async () => {
+      (resourceUri, variables, ctx) => admitted(ctx, async () => {
         const [run, namespace] = [variables.run, variables.namespace].map(v => Array.isArray(v) ? v[0] : v);
         const input = tools.replay.schema.parse(config.mode === 'account' ? { namespace, run } : { run });
         const text = JSON.stringify(compact('replay', await tools.replay.call(input)));
@@ -315,7 +313,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
     const validFields = Object.keys(tool.schema.shape);
     older[name] = server.registerTool(name, { ...shown(tool), inputSchema: tool.schema }, async (args, ctx) => {
       try {
-        return await admitted(async () => {
+        return await admitted(ctx, async () => {
           const input = tool.schema.parse(args ?? {});
           if (name === 'fork' && supportsFormElicitation(server, ctx)) {
             const resp = inputResponse(ctx?.mcpReq?.inputResponses, 'confirm_fork');
@@ -386,10 +384,10 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       older[tool.name]?.remove();
       server.registerTool(tool.name, { inputSchema: unchecked(tool.inputSchema) }, async (args, ctx) => {
         try {
-          const text = await admitted(() => {
+          const text = await admitted(ctx, () => {
             renewKey();
             return callTool({ ...askConfig, key: config.key }, tool, args, {
-              files: !hosted, inside: process.cwd(), signal: ctx.mcpReq.signal,
+              files: !hosted, inside: process.cwd(),
             });
           });
           onAnswer?.();

@@ -44,9 +44,9 @@ export async function listTools(config, files) {
 }
 
 // The text for the agent. With `files` it may name a file, only below the folder `inside` if that is set.
-export async function callTool(config, tool, args, { files, inside, signal } = {}) {
+export async function callTool(config, tool, args, { files, inside } = {}) {
   const path = 's3/ask/' + encodeURIComponent(tool.name);
-  const options = { query: query(config, files), body: args, signal, seconds: 150 };
+  const options = { query: query(config, files), body: args, seconds: 150 };
   if (files && tool.inputSchema.properties?.save_to) {
     const { save_to: file, ...body } = args;
     options.body = body;

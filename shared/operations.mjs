@@ -1,5 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+// Every request below waits for its turn.
+import { asWrite, fetchInTurn as fetch } from './burst.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
 const runId = z.string().regex(/^(?:[0-9]{1,39}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$/,
@@ -54,11 +56,6 @@ export const targetSettings = z.object({
 
 export const settings = targetSettings.safeExtend({ key: z.string().trim().min(1) });
 
-// Internal to hosted OAuth. Local profiles always require a fixed read namespace.
-export const accountSettings = z.strictObject({
-  url: targetSettings.shape.url, key: settings.shape.key, mode: z.literal('account'),
-});
-
 const uncertainFork = 'Fork outcome unknown. Retry with the same child ID, or search by parent_run_id first.';
 const hints = {
   400: 'Check input fields against the tool schema.',
@@ -67,7 +64,6 @@ const hints = {
   404: 'No such corpus or run. Find run IDs with search or query.',
   409: 'Inspect current state before retrying.',
   422: 'Check input fields against the tool schema.',
-  429: 'Wait before retrying.',
 };
 
 export function fail(message, fields) {
@@ -115,15 +111,16 @@ export async function readBody(response, slot) {
 }
 
 // Sends one request and returns the response, whatever its status.
-export async function send(config, path, { query, body, uncertain, accept, signal, seconds = 90 } = {}) {
-  if (config.reads && !config.reads()) throw new Error('Hosted API reads must run inside a tool call.');
+export async function send(config, path, { query, body, uncertain, accept, seconds = 90 } = {}) {
+  const slot = config.reads?.();
+  if (config.reads && !slot) throw new Error('Hosted API reads must run inside a tool call.');
   const search = query ? '?' + new URLSearchParams(query) : '';
-  const signals = [signal, seconds && AbortSignal.timeout(seconds * 1000)].filter(Boolean);
   return fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json', ...(accept ? { accept } : {}) },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.any(signals),
+    body: JSON.stringify(body), redirect: 'error', park: slot?.park, seconds,
   }).catch(error => {
+    if (error.code === 'busy') throw Object.assign(error, { detail: serverError(error.text).detail });
     const timedOut = error.name === 'TimeoutError';
     throw fail(
       uncertain || (timedOut
@@ -173,11 +170,8 @@ function tidyRun(meta) {
 
 // Time-ordered UUIDv7, the same child ID format as the Python SDK.
 function newRunId() {
-  const bytes = randomBytes(16);
-  bytes.writeUIntBE(Date.now(), 0, 6);
-  bytes[6] = 0x70 | (bytes[6] & 0x0f);
-  bytes[8] = 0x80 | (bytes[8] & 0x3f);
-  return bytes.toString('hex').replace(/(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+  const time = Date.now().toString(16).padStart(12, '0');
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${randomUUID().slice(15)}`;
 }
 
 function extractChatAttrText(attrs) {
@@ -985,10 +979,10 @@ export function operations(config) {
         if (step >= parent.steps.length)
           throw fail(`Use a zero-based step from 0 to ${parent.steps.length - 1}.`, { code: 'invalid_step' });
         const child = child_run_id ?? newRunId();
-        const meta = await api('s3/record/fork', {
+        const meta = await asWrite(() => api('s3/record/fork', {
           query: { prefix }, body: { parent_run_id: run, run_id: child, at_step: step, steps: [] },
           uncertain: uncertainFork + ' Child ID: ' + child,
-        });
+        }));
         return { run: tidyRun(meta) };
       },
       true,

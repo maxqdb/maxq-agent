@@ -4,39 +4,99 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { listTools } from '../shared/ask.mjs';
+import { standIn, tooBusy } from '../shared/burst.mjs';
 import { UNSEEN, operations, namespaceId, request } from '../shared/operations.mjs';
 import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 
 // One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
 // 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
 // bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
-const hostedLimits = { calls: 32, callsPerGrant: 8, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20 };
+// Calls above these limits wait. In the line for a slot each takes about 0.2 MB, or 0.4 MB with the largest
+// arguments, so it has room for the 128 calls that one connection may send at once and some of others.
+// A call that waits for the API or for bytes gives up its slot meanwhile, but still counts as one of its connection.
+const hostedLimits = {
+  calls: 32, callsPerGrant: 8, waiting: 160, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
+};
 const hostedReads = new AsyncLocalStorage();
 
 function toolGate(limits) {
   let calls = 0, held = 0;
-  const perGrant = new Map();
-  return grant => {
-    const mine = perGrant.get(grant) ?? 0;
-    if (calls >= limits.calls || mine >= limits.callsPerGrant) return;
+  const perGrant = new Map(), line = [], forBytes = [], all = [];
+  const running = grant => perGrant.get(grant) ?? 0;
+  const free = grant => calls < limits.calls && running(grant) < limits.callsPerGrant;
+  function enter(grant) {
     calls++;
-    perGrant.set(grant, mine + 1);
-    let reserved = 0;
+    perGrant.set(grant, running(grant) + 1);
+  }
+  // The connection with the fewest calls under way is next, so that one with a long line cannot hold up the others.
+  function next() {
+    let first;
+    for (const entry of line)
+      if (free(entry.grant) && (!first || running(entry.grant) < running(first.grant))) first = entry;
+    if (!first) return;
+    enter(first.grant);
+    first.go();
+  }
+  function leave(grant) {
+    calls--;
+    const left = running(grant) - 1;
+    if (left) perGrant.set(grant, left);
+    else perGrant.delete(grant);
+    next();
+  }
+  return async grant => {
+    const turn = async () => free(grant) ? enter(grant) : standIn(line, { grant });
+    const own = all.filter(other => other === grant).length;
+    // The error tells only how many calls of the same connection wait.
+    if (all.length >= limits.calls + limits.waiting || own >= limits.callsPerGrant + limits.waitingPerGrant ||
+        (!free(grant) && line.length >= limits.waiting)) throw tooBusy(own - running(grant));
+    all.push(grant);
+    const gone = () => all.splice(all.indexOf(grant), 1);
+    await turn().catch(error => {
+      gone();
+      throw error;
+    });
+    let inside = true, reserved = 0, others;
+    const drop = () => {
+      held -= reserved;
+      reserved = 0;
+    };
+    // Others use the slot during the wait. Afterwards the call stands in line for one again, at its old position.
+    const park = async wait => {
+      inside = false;
+      leave(grant);
+      await wait();
+      await turn();
+      inside = true;
+    };
     return {
       limit: limits.responseBytes,
       take(bytes) {
-        if (held + bytes > limits.heldBytes) return false;
+        if (held + bytes > limits.heldBytes) {
+          others = held > reserved;
+          return false;
+        }
         held += bytes;
         reserved += bytes;
         return true;
       },
+      // Runs a call that only reads. When the bytes of others leave no room, it lets go of its own, waits until
+      // another call returns, and reads again. So two calls never wait for each other.
+      async run(work) {
+        for (;;) {
+          others = false;
+          try { return await hostedReads.run(this, work); }
+          catch (error) { if (!others) throw error; }
+          drop();
+          if (held) await park(() => standIn(forBytes));
+        }
+      },
+      park,
       release() {
-        calls--;
-        held -= reserved;
-        reserved = 0;
-        const left = perGrant.get(grant) - 1;
-        if (left) perGrant.set(grant, left);
-        else perGrant.delete(grant);
+        gone();
+        drop();
+        forBytes[0]?.go();
+        if (inside) leave(grant);
       },
     };
   };
@@ -169,9 +229,9 @@ function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2
   };
 }
 
-export async function createHostedMcpHandler(resolveConfig, { instrumentServer } = {}) {
+export async function createHostedMcpHandler(resolveConfig, { instrumentServer, patience, limits } = {}) {
   const skills = await loadBundledSkills();
-  const gate = toolGate(hostedLimits);
+  const gate = toolGate({ ...hostedLimits, ...limits });
   const offered = toolCache();
   return createMcpHandler(async ctx => {
     const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
@@ -182,7 +242,8 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer }
       hosted: true,
       skills,
       admit,
-      readsStore: hostedReads,
+      patience,
+      readsStore: { run: (slot, work) => slot.run(work) },
       ask,
       askConfig: { ...config, namespace },
       customTools: config.mode === 'account' ? accountTools(config) : undefined,
