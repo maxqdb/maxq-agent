@@ -8,9 +8,10 @@ import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 // One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
 // 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
 // bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
-// Calls above the first two limits wait in a line. A connection may send 128 calls at once.
+// Calls above the first two limits wait in a line, where each takes about 0.2 MB, or 0.4 MB with the
+// largest arguments. So one connection may send 128 calls at once, and two may do so at the same time.
 const hostedLimits = {
-  calls: 32, callsPerGrant: 8, waiting: 480, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
+  calls: 32, callsPerGrant: 8, waiting: 240, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
 };
 const hostedReads = new AsyncLocalStorage();
 

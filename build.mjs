@@ -24,8 +24,8 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     for (const path of ['shared/burst.mjs', 'shared/discovery.mjs', 'skills/maxq/references/operations.md', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       const text = readFileSync(join(root, path), 'utf8');
-      // Comments stay in the repository. Their lines stay empty, so that an error names the same line in both.
-      writeFileSync(join(dir, path), path.endsWith('.mjs') ? text.replace(/^ *\/\/.*/gm, '') : text);
+      // Comments stay in the repository.
+      writeFileSync(join(dir, path), path.endsWith('.mjs') ? text.replace(/^ *\/\/.*\n/gm, '') : text);
     }
     execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', dist], { cwd: dir, stdio: 'inherit' });
   } finally {
