@@ -71,6 +71,8 @@ function compactStats(data) {
 
 function compact(name, data) {
   if (name === 'stats') return compactStats(data);
+  if (data.imported?.[UNSEEN]) return Object.fromEntries(Object.entries(data)
+    .map(([part, value]) => [part, value[UNSEEN] ? compact(name, value) : value]));
   if (name === 'search') return { ...data, hits: data.hits.map(hit => ({ ...runSummary(hit), score: hit.score })) };
   if (name === 'query') {
     const {

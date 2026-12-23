@@ -64,3 +64,7 @@ Errors are JSON with `error`, `message` and sometimes `detail`. `not_found` mean
 ## Recording and training
 
 Record rollouts and export training batches with the MaxQ Python SDK and a separate namespace-scoped write key. Preserve the original sampled IDs and logprobs. Never rebuild training targets by retokenizing text.
+
+## Imported runs
+
+A namespace holds recorded runs, imported runs (a history loaded with the SDK), or both; `stats` counts them together. `search` and `query` answer for imported runs under `imported`, next to `recorded` if there are both. Report the two separately, and page one with `history: true` (imported) or `false` (recorded). `replay` marks an imported run with `imported: true`.
