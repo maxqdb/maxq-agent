@@ -15,7 +15,7 @@ const tokenizer = { name: 'utf8-bytes', vocab_size: 256, chat_template_hash: nul
 const makeRun = (id, status, text) => ({ id, status, text });
 const recordedRuns = [1, 2, 3].map(i => makeRun(`01a27700-0000-7000-8000-00000000000${i}`, 'Succeeded', 'recorded text'));
 const importedRuns = [0, 1, 2, 3, 4].map(i =>
-  makeRun(`e40079cd-b045-1fde-0000-00000000000${i}`, i < 2 ? 'Failed' : 'Succeeded', 'imported text'));
+  makeRun(`20000000-0000-4000-8000-00000000000${i}`, i < 2 ? 'Failed' : 'Succeeded', 'imported text'));
 
 // Answers as maxq-server does. `requests` lists what arrived, `store` holds the runs of each collection.
 async function setup(t, namespaces) {
