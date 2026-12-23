@@ -92,7 +92,7 @@ async function sendWebResponse(res, webRes) {
   }
 }
 
-function toWebRequest(req, fullUrl, body) {
+function toWebRequest(req, fullUrl, body, signal) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     const kl = k.toLowerCase();
@@ -100,7 +100,7 @@ function toWebRequest(req, fullUrl, body) {
     if (Array.isArray(v)) for (const item of v) headers.append(k, item);
     else if (v !== undefined) headers.set(k, v);
   }
-  const init = { method: req.method, headers };
+  const init = { method: req.method, headers, signal };
   if (body !== undefined && req.method !== 'GET' && req.method !== 'HEAD') {
     init.body = typeof body === 'string' ? body : JSON.stringify(body);
   }
@@ -164,7 +164,9 @@ export function createHosted(options) {
         enableConversationId: false,
       })
     : undefined;
-  const handlerPromise = createHostedMcpHandler(ctx => ctx.authInfo.extra.config, { instrumentServer });
+  const handlerPromise = createHostedMcpHandler(ctx => ctx.authInfo.extra.config, {
+    instrumentServer, patience: options.patience, limits: options.limits,
+  });
   const fetchPromise = handlerPromise.then(handler => {
     const base = (webReq, ctx) => handler.fetch(webReq, ctx);
     return posthog ? withMcpSessionHeader(base) : base;
@@ -340,15 +342,18 @@ export function createHosted(options) {
       return res.status(400).json({ jsonrpc: '2.0', id: null,
         error: { code: -32600, message: 'Batch requests are not supported. Send one JSON-RPC message per request.' } });
     }
+    // A client that hangs up cancels its call, so that the call leaves the line.
+    const gone = new AbortController();
+    res.once('close', () => { if (!res.writableFinished) gone.abort(); });
     try {
       const authInfo = req.auth;
       delete req.auth;
       const mcpFetch = await fetchPromise;
-      const webReq = toWebRequest(req, origin + req.originalUrl, req.body);
+      const webReq = toWebRequest(req, origin + req.originalUrl, req.body, gone.signal);
       const mcpRes = await mcpFetch(webReq, { authInfo, parsedBody: req.body });
       await sendWebResponse(res, mcpRes);
     } catch (error) {
-      next(error);
+      if (!gone.signal.aborted) next(error);
     }
   });
   app.all('/mcp', (req, res) => res.set('Allow', 'POST').sendStatus(405));

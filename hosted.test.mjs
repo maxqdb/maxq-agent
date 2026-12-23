@@ -68,7 +68,7 @@ async function stubApi(t) {
   return { url: 'http://127.0.0.1:' + server.address().port, routes };
 }
 
-async function hostedServer(t, { clock, posthogToken, posthogHost } = {}) {
+async function hostedServer(t, { clock, posthogToken, posthogHost, patience, limits } = {}) {
   const api = await stubApi(t);
   const dir = mkdtempSync(join(tmpdir(), 'mqh-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -82,6 +82,8 @@ async function hostedServer(t, { clock, posthogToken, posthogHost } = {}) {
     api: api.url,
     database,
     encryptionKey: randomBytes(32),
+    patience,
+    limits,
     ...(clock ? { clock } : {}),
     ...(posthogToken ? { posthogToken } : {}),
     ...(posthogHost ? { posthogHost } : {}),
@@ -158,8 +160,8 @@ async function hostedServer(t, { clock, posthogToken, posthogHost } = {}) {
     const tokens = await exchange(ip, client_id, handleOf(await authorize(ip, client_id)));
     return { client_id, ...tokens };
   }
-  async function mcp(ip, accessToken) {
-    const client = new Client({ name: 'test', version: '1' });
+  async function mcp(ip, accessToken, options) {
+    const client = new Client({ name: 'test', version: '1' }, options);
     await client.connect(new StreamableHTTPClientTransport(new URL('/mcp', origin), {
       requestInit: { headers: { authorization: 'Bearer ' + accessToken, 'x-forwarded-for': ip } },
     }));
@@ -309,7 +311,8 @@ test('a client without consent expires after an hour, unless a request is in pro
 });
 
 test('tool calls cannot fan out or buffer unbounded data', async t => {
-  const h = await hostedServer(t);
+  // Calls above the limits wait. Here they give up soon.
+  const h = await hostedServer(t, { patience: 0.5 });
   const user = await h.connect('192.0.2.40');
   const client = await h.mcp('192.0.2.40', user.access_token);
 
@@ -387,6 +390,77 @@ test('tool calls cannot fan out or buffer unbounded data', async t => {
   // Every slot and byte is released afterwards.
   h.api.routes['/v1/s3/record'] = (req, res) => res.end(three);
   assert.equal((await client.callTool({ name: 'replay', arguments: { run: '7', step: 0 } })).structuredContent.step.step_idx, 0);
+});
+
+test('calls above the hosted limits wait in line for their turn', async t => {
+  const h = await hostedServer(t, { limits: { calls: 10 } });
+  const user = await h.connect('192.0.2.50');
+  const client = await h.mcp('192.0.2.50', user.access_token);
+  const other = await h.mcp('192.0.2.51', (await h.connect('192.0.2.51')).access_token);
+  // This protocol version cancels a call by closing its request.
+  const third = await h.mcp('192.0.2.52', (await h.connect('192.0.2.52')).access_token, { versionNegotiation: { mode: 'auto' } });
+  const active = new Map(), most = new Map(), served = [];
+  let work = () => new Promise(resolve => setTimeout(resolve, 5));
+  h.api.routes['/v1/s3/record'] = async (req, res) => {
+    const id = new URL(req.url, 'http://api').searchParams.get('run_id');
+    const key = req.headers.authorization;
+    served.push(id);
+    active.set(key, (active.get(key) ?? 0) + 1);
+    most.set(key, Math.max(most.get(key) ?? 0, active.get(key)));
+    res.once('close', () => active.set(key, active.get(key) - 1));
+    await work(id);
+    res.end(String(recordBody(1000)).replace('"run_id":"7"', `"run_id":"${id}"`));
+  };
+  const replay = (c, id, options) => c.callTool({ name: 'replay', arguments: { run: String(id) } }, options);
+  const reached = async done => { while (!done()) await new Promise(resolve => setTimeout(resolve, 5)); };
+
+  // 128 at once: 8 are under way at a time, and each call gets its own answer.
+  const results = await Promise.all(Array.from({ length: 128 }, (_, i) => replay(client, i)));
+  results.forEach((result, i) => assert.equal(result.structuredContent?.run.run_id, String(i), result.content[0].text));
+  assert.ok(Math.max(...most.values()) <= 8, String([...most.values()]));
+
+  // One connection has a line of its own. Another one gets the free places at once, and then the next that is free.
+  const held = new Map();
+  work = id => new Promise(resolve => held.set(id, resolve));
+  const long = Array.from({ length: 12 }, (_, i) => replay(client, 200 + i));
+  await reached(() => held.size === 8);
+  const short = [300, 301].map(id => replay(other, id));
+  await reached(() => held.size === 10);
+  // A client that hangs up leaves the line, and its question is never sent on.
+  const gone = new AbortController();
+  const left = assert.rejects(replay(third, 400, { signal: gone.signal }));
+  await new Promise(resolve => setTimeout(resolve, 200));
+  gone.abort();
+  await left;
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const next = replay(third, 401);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  held.get('200')();
+  // Four calls of the first connection came earlier, but the third connection has none under way.
+  await reached(() => held.size === 11);
+  assert.ok(held.has('401'), [...held.keys()].join());
+  work = async () => {};
+  for (const finish of held.values()) finish();
+  for (const result of await Promise.all([...long, ...short, next])) assert.ok(!result.isError);
+  assert.ok(!served.includes('400'));
+});
+
+test('the hosted line has an end', async t => {
+  const h = await hostedServer(t, { limits: { callsPerGrant: 1, waitingPerGrant: 2 } });
+  const client = await h.mcp('192.0.2.60', (await h.connect('192.0.2.60')).access_token);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  h.api.routes['/v1/namespaces/ns/stats'] = async (req, res) => {
+    await held;
+    res.end(JSON.stringify({ namespace: 'ns', run_count: 1 }));
+  };
+  const results = Array.from({ length: 4 }, () => client.callTool({ name: 'stats', arguments: {} }));
+  const refused = toolError(await Promise.race(results));
+  assert.equal(refused.error, 'busy');
+  assert.match(refused.message, /waited 0 s, with 2 others in line/);
+  assert.match(refused.hint, /^Call again in \d+ s, with fewer calls at once/);
+  release();
+  assert.equal((await Promise.all(results)).filter(result => !result.isError).length, 3);
 });
 
 test('PostHog MCP analytics emits $mcp_tool_call without leaking trajectory payloads', async t => {

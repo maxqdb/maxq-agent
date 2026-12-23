@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+// Every request below waits for its turn.
+import { asWrite, fetchInTurn as fetch } from './burst.mjs';
 
 const limit = z.number().int().min(1).max(100).default(10).describe('Maximum items to return.');
 const runId = z.string().regex(/^(?:[0-9]{1,39}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$/,
@@ -57,7 +59,6 @@ const hints = {
   404: 'No such corpus or run. Find run IDs with search or query.',
   409: 'Inspect current state before retrying.',
   422: 'Check input fields against the tool schema.',
-  429: 'Wait before retrying.',
 };
 
 function fail(message, fields) {
@@ -113,6 +114,7 @@ export async function request(config, path, { query, body, uncertain } = {}) {
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json' },
     body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(90000),
   }).catch(error => {
+    if (error.code === 'busy') throw error;
     const timedOut = error.name === 'TimeoutError';
     throw fail(
       uncertain || (timedOut
@@ -433,7 +435,7 @@ async function fallbackTopErrors(record, filterIds, compareIds, totalFilter, tot
     const samples = new Map();
     let sawTool = false;
     for (const id of ids) {
-      const rec = await record(id).catch(() => null);
+      const rec = await record(id).catch(error => { if (error.code === 'busy') throw error; });
       if (!rec?.steps) continue;
       const toolSteps = rec.steps.filter(s => s.role === 'ToolResult');
       const steps = toolSteps.length ? (sawTool = true, toolSteps) : rec.steps;
@@ -957,10 +959,10 @@ export function operations(config) {
         if (step >= parent.steps.length)
           throw fail(`Use a zero-based step from 0 to ${parent.steps.length - 1}.`, { code: 'invalid_step' });
         const child = child_run_id ?? newRunId();
-        const meta = await api('s3/record/fork', {
+        const meta = await asWrite(() => api('s3/record/fork', {
           query: { prefix }, body: { parent_run_id: run, run_id: child, at_step: step, steps: [] },
           uncertain: uncertainFork + ' Child ID: ' + child,
-        });
+        }));
         return { run: tidyRun(meta) };
       },
       true,

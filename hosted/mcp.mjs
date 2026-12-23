@@ -1,23 +1,44 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { standIn, tooBusy } from '../shared/burst.mjs';
 import { UNSEEN, operations, namespaceId, request } from '../shared/operations.mjs';
 import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 
 // One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
 // 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
 // bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
-const hostedLimits = { calls: 32, callsPerGrant: 8, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20 };
+// Calls above the first two limits wait in a line. A connection may send 128 calls at once.
+const hostedLimits = {
+  calls: 32, callsPerGrant: 8, waiting: 480, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
+};
 const hostedReads = new AsyncLocalStorage();
 
 function toolGate(limits) {
   let calls = 0, held = 0;
-  const perGrant = new Map();
-  return grant => {
-    const mine = perGrant.get(grant) ?? 0;
-    if (calls >= limits.calls || mine >= limits.callsPerGrant) return;
+  const perGrant = new Map(), line = [];
+  const running = grant => perGrant.get(grant) ?? 0;
+  const free = grant => calls < limits.calls && running(grant) < limits.callsPerGrant;
+  function enter(grant) {
     calls++;
-    perGrant.set(grant, mine + 1);
+    perGrant.set(grant, running(grant) + 1);
+  }
+  // The connection with the fewest calls under way is next, so that one with a long line cannot hold up the others.
+  function next() {
+    let first;
+    for (const entry of line)
+      if (free(entry.grant) && (!first || running(entry.grant) < running(first.grant))) first = entry;
+    if (!first) return;
+    enter(first.grant);
+    first.go();
+  }
+  return async grant => {
+    if (free(grant)) enter(grant);
+    else {
+      if (line.length >= limits.waiting || line.filter(entry => entry.grant === grant).length >= limits.waitingPerGrant)
+        throw tooBusy(line.length);
+      await standIn(line, { grant });
+    }
     let reserved = 0;
     return {
       limit: limits.responseBytes,
@@ -31,9 +52,10 @@ function toolGate(limits) {
         calls--;
         held -= reserved;
         reserved = 0;
-        const left = perGrant.get(grant) - 1;
+        const left = running(grant) - 1;
         if (left) perGrant.set(grant, left);
         else perGrant.delete(grant);
+        next();
       },
     };
   };
@@ -130,9 +152,9 @@ function accountTools(config) {
   return tools;
 }
 
-export async function createHostedMcpHandler(resolveConfig, { instrumentServer } = {}) {
+export async function createHostedMcpHandler(resolveConfig, { instrumentServer, patience, limits } = {}) {
   const skills = await loadBundledSkills();
-  const gate = toolGate(hostedLimits);
+  const gate = toolGate({ ...hostedLimits, ...limits });
   return createMcpHandler(async ctx => {
     const config = { ...await resolveConfig(ctx), reads: () => hostedReads.getStore() };
     // Count per user connection. Several users may share one OAuth client registration.
@@ -141,6 +163,7 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer }
       hosted: true,
       skills,
       admit,
+      patience,
       readsStore: hostedReads,
       customTools: config.mode === 'account' ? accountTools(config) : undefined,
       instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,

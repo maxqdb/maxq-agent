@@ -9,6 +9,7 @@ import {
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
+import { oneCall } from '../shared/burst.mjs';
 import { reference } from '../shared/discovery.mjs';
 import { UNSEEN, operations, failure, remaining, sanitizeText } from '../shared/operations.mjs';
 import { readFileSync } from 'node:fs';
@@ -216,7 +217,7 @@ export async function loadBundledSkills() {
   return cachedSkills;
 }
 
-export function createMcpServer(config, reload, { hosted = false, skills, admit, readsStore, customTools, instrumentServer } = {}) {
+export function createMcpServer(config, reload, { hosted = false, skills, admit, readsStore, customTools, instrumentServer, patience } = {}) {
   const tools = customTools ?? operations(config);
   const { version } = JSON.parse(read('../package.json'));
   const server = new McpServer(
@@ -271,14 +272,9 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
         description: 'Compact run summary and step outline for a trajectory run ID (equivalent to replay without step).',
         mimeType: 'application/json',
       },
-      async (resourceUri, variables) => {
-        const slot = admit?.();
+      (resourceUri, variables, ctx) => oneCall(async () => {
+        const slot = await admit?.();
         try {
-          if (admit && !slot) {
-            throw Object.assign(new Error('MaxQ is handling too many tool calls right now.'), {
-              code: 'busy', retryable: true, next: 'Retry in a few seconds.',
-            });
-          }
           const runVal = Array.isArray(variables.run) ? variables.run[0] : variables.run;
           const nsVal = Array.isArray(variables.namespace) ? variables.namespace[0] : variables.namespace;
           const args = config.mode === 'account' ? { namespace: nsVal, run: runVal } : { run: runVal };
@@ -291,7 +287,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
         } finally {
           slot?.release();
         }
-      },
+      }, ctx.mcpReq.signal, patience),
     );
   }
   for (const [name, tool] of Object.entries(tools)) {
@@ -301,14 +297,10 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       description: (config.namespace ? `[ns:${config.namespace}] ` : '') + tool.description,
       inputSchema: tool.schema,
       annotations: { readOnlyHint: !tool.write, destructiveHint: false, idempotentHint: !tool.write, openWorldHint: false },
-    }, async (args, ctx) => {
-      const slot = admit?.();
+    }, (args, ctx) => oneCall(async () => {
+      let slot;
       try {
-        if (admit && !slot) {
-          throw Object.assign(new Error('MaxQ is handling too many tool calls right now.'), {
-            code: 'busy', retryable: true, next: 'Retry in a few seconds.',
-          });
-        }
+        slot = await admit?.();
         const input = tool.schema.parse(args ?? {});
         if (name === 'fork' && supportsFormElicitation(server, ctx)) {
           const resp = inputResponse(ctx?.mcpReq?.inputResponses, 'confirm_fork');
@@ -379,7 +371,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       } finally {
         slot?.release();
       }
-    });
+    }, ctx.mcpReq.signal, patience));
   }
   return server;
 }
