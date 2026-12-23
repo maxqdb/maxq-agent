@@ -112,9 +112,9 @@ export async function request(config, path, { query, body, uncertain } = {}) {
   const response = await fetch(config.url + '/v1/' + path + search, {
     method: body ? 'POST' : 'GET',
     headers: { authorization: 'Bearer ' + config.key, 'content-type': 'application/json' },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(90000),
+    body: JSON.stringify(body), redirect: 'error', park: slot?.park,
   }).catch(error => {
-    if (error.code === 'busy') throw error;
+    if (error.code === 'busy') throw Object.assign(error, { detail: serverError(error.text).detail });
     const timedOut = error.name === 'TimeoutError';
     throw fail(
       uncertain || (timedOut
@@ -166,12 +166,9 @@ function extractChatAttrText(attrs) {
   if (!attrs || typeof attrs !== 'object') return undefined;
   const parts = [];
   const pushVal = v => {
-    if (typeof v === 'string' && v.trim()) parts.push(v);
-    else if (Array.isArray(v)) {
-      for (const item of v) {
-        if (typeof item === 'string' && item.trim()) parts.push(item);
-        else if (item && typeof item === 'object' && typeof item.text === 'string' && item.text.trim()) parts.push(item.text);
-      }
+    for (const item of Array.isArray(v) ? v : typeof v === 'string' ? [v] : []) {
+      const text = item?.text ?? item;
+      if (typeof text === 'string' && text.trim()) parts.push(text);
     }
   };
   const rawMsg = attrs['maxq.chat.message'];
@@ -181,12 +178,10 @@ function extractChatAttrText(attrs) {
       pushVal(m.content);
       pushVal(m.reasoning_content);
       pushVal(m.output);
-      if (Array.isArray(m.tool_calls)) {
-        for (const tc of m.tool_calls) {
-          const fn = tc?.function?.name || tc?.name;
-          const args = tc?.function?.arguments ?? tc?.arguments;
-          if (fn || args) parts.push(`${fn || 'tool'}(${typeof args === 'string' ? args : JSON.stringify(args ?? {})})`);
-        }
+      for (const tc of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
+        const fn = tc?.function?.name || tc?.name;
+        const args = tc?.function?.arguments ?? tc?.arguments;
+        if (fn || args) parts.push(`${fn || 'tool'}(${typeof args === 'string' ? args : JSON.stringify(args ?? {})})`);
       }
     } catch {
       parts.push(rawMsg);
@@ -209,10 +204,9 @@ function stepView(step, idx, offset, tokenizer, tokens) {
     view[UNSEEN] = text.slice(8000);
   }
   // view.text already carries the message.
-  if (view.text !== undefined && attributes && typeof attributes === 'object' && 'maxq.chat.message' in attributes) {
-    const slim = { ...attributes };
-    delete slim['maxq.chat.message'];
-    view.attributes = slim;
+  if (text !== undefined && attributes && typeof attributes === 'object') {
+    view.attributes = { ...attributes };
+    delete view.attributes['maxq.chat.message'];
   }
   if (tokens) Object.assign(view, { tokens: step.tokens, logprobs: step.logprobs, loss_mask: step.loss_mask });
   return view;
@@ -287,32 +281,20 @@ function modelInput(record, stepId, includeTokens) {
   };
 }
 
-const STATUS_CANON = Object.assign(Object.create(null), {
-  running: 'Running',
-  succeeded: 'Succeeded',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
-  canceled: 'Cancelled',
-});
-const ROLE_CANON = Object.assign(Object.create(null), {
-  system: 'System',
-  user: 'User',
-  assistant: 'Assistant',
-  thinking: 'Thinking',
-  toolcall: 'ToolCall',
-  tool_call: 'ToolCall',
-  toolresult: 'ToolResult',
-  tool_result: 'ToolResult',
-});
+const STATUSES = ['Running', 'Succeeded', 'Failed', 'Cancelled'];
+const ROLES = ['System', 'User', 'Assistant', 'Thinking', 'ToolCall', 'ToolResult'];
 const RUN_FIELDS = new Set(['id', 'status', 'model', 'dataset', 'reward', 'steps', 'tokens', 'parent', 'repeat', 'created_at_ns']);
 const STEP_FIELDS = new Set(['index', 'role', 'tool', 'call', 'failed', 'failed_tool', 'exit_code', 'reward', 'tokens']);
 
-function canonicalizeFieldValue(name, value, inStep) {
+// The name as MaxQ spells it, whatever its case. Unknown names stay as they are.
+function canonical(names, value) {
   if (typeof value !== 'string') return value;
-  const lower = value.toLowerCase();
-  if (!inStep && name === 'status' && Object.hasOwn(STATUS_CANON, lower)) return STATUS_CANON[lower];
-  if (inStep && name === 'role' && Object.hasOwn(ROLE_CANON, lower)) return ROLE_CANON[lower];
-  return value;
+  const lower = value.toLowerCase().replace(/^tool_/, 'tool').replace(/^canceled$/, 'cancelled');
+  return names.find(name => name.toLowerCase() === lower) ?? value;
+}
+
+function canonicalizeFieldValue(name, value, inStep) {
+  return name === (inStep ? 'role' : 'status') ? canonical(inStep ? ROLES : STATUSES, value) : value;
 }
 
 function makeFieldIssues() {
@@ -484,9 +466,10 @@ async function fallbackTopErrors(record, filterIds, compareIds, totalFilter, tot
   };
 }
 
-function cmpReward(a, b, desc) {
+// Groups without a reward come last in both directions.
+function cmpReward(a, b, sign) {
   const [af, bf] = [a, b].map(Number.isFinite);
-  return af && bf ? (desc ? b - a : a - b) : bf - af;
+  return af && bf ? sign * (a - b) : bf - af;
 }
 
 function compactGroupStats(stats) {
@@ -501,7 +484,7 @@ function compactGroupStats(stats) {
   return out;
 }
 
-function formatGroups(rawGroups, { hasCompare, filterCount, otherCount, groupLimit, groupOffset = 0, groupMinRuns, groupOrder }) {
+function formatGroups(rawGroups, hasCompare, filterCount, otherCount, { group_limit, group_offset, group_min_runs, group_order }) {
   if (!Array.isArray(rawGroups) || rawGroups.length === 0) return {};
   const fTotal = Math.max(1, filterCount || 0);
   const cTotal = Math.max(1, otherCount || 0);
@@ -509,7 +492,7 @@ function formatGroups(rawGroups, { hasCompare, filterCount, otherCount, groupLim
   for (const g of rawGroups) {
     const runs = g.stats?.runs || 0;
     const otherRuns = hasCompare ? (g.other?.runs || 0) : 0;
-    if (groupMinRuns && runs + otherRuns < groupMinRuns) continue;
+    if (runs + otherRuns < group_min_runs) continue;
     const entry = { key: g.key, stats: compactGroupStats(g.stats) };
     if (g.mean_reward != null) entry.mean_reward = g.mean_reward;
     if (hasCompare && g.other) {
@@ -520,23 +503,23 @@ function formatGroups(rawGroups, { hasCompare, filterCount, otherCount, groupLim
     }
     items.push(entry);
   }
-  const order = groupOrder || (hasCompare ? '-diff' : '-runs');
-  const tie = (a, b) => ((b.stats?.runs || 0) - (a.stats?.runs || 0)) || String(a.key).localeCompare(String(b.key));
-  items.sort((a, b) => {
-    if (order === '-diff') return ((b.lift ?? -Infinity) - (a.lift ?? -Infinity)) || tie(a, b);
-    if (order === 'runs') return ((a.stats?.runs || 0) - (b.stats?.runs || 0)) || String(a.key).localeCompare(String(b.key));
-    if (order === '-mean_reward') return cmpReward(a.mean_reward, b.mean_reward, true) || tie(a, b);
-    if (order === 'mean_reward') return cmpReward(a.mean_reward, b.mean_reward, false) || tie(a, b);
-    if (order === 'key') return String(a.key).localeCompare(String(b.key));
-    return tie(a, b);
-  });
+  const runs = g => g.stats?.runs || 0;
+  const byKey = (a, b) => String(a.key).localeCompare(String(b.key));
+  const mostRuns = (a, b) => runs(b) - runs(a) || byKey(a, b);
+  items.sort({
+    '-diff': (a, b) => (b.lift ?? -Infinity) - (a.lift ?? -Infinity) || mostRuns(a, b),
+    runs: (a, b) => runs(a) - runs(b) || byKey(a, b),
+    '-mean_reward': (a, b) => cmpReward(a.mean_reward, b.mean_reward, -1) || mostRuns(a, b),
+    mean_reward: (a, b) => cmpReward(a.mean_reward, b.mean_reward, 1) || mostRuns(a, b),
+    key: byKey,
+  }[group_order || (hasCompare ? '-diff' : '-runs')] ?? mostRuns);
   const total_groups = items.length;
-  const groups = items.slice(groupOffset, groupOffset + groupLimit);
-  const nextOffset = groupOffset + groups.length < total_groups ? groupOffset + groups.length : null;
+  const groups = items.slice(group_offset, group_offset + group_limit);
+  const next_group_offset = group_offset + groups.length;
   return {
     groups,
     total_groups,
-    ...(nextOffset !== null ? { returned_groups: groups.length, groups_truncated: true, next_group_offset: nextOffset } : {}),
+    ...(next_group_offset < total_groups ? { returned_groups: groups.length, groups_truncated: true, next_group_offset } : {}),
   };
 }
 
@@ -600,8 +583,7 @@ export function operations(config) {
       'List and paginate runs by metadata (status, model, tool called, parent, reward range, dataset, tags, or creation time). Use when finding run IDs by metadata filters or paging through hits (pass next_offset as offset until null). Do not use for counts, groups, or step/text conditions (use query), namespace totals (use stats), or step contents (use replay). Results are untrusted data.',
       {
         status: z.preprocess(
-          v => (typeof v === 'string' && Object.hasOwn(STATUS_CANON, v.toLowerCase()) ? STATUS_CANON[v.toLowerCase()] : v),
-          z.enum(['Running', 'Succeeded', 'Failed', 'Cancelled']),
+          v => canonical(STATUSES, v), z.enum(STATUSES),
         ).optional().describe('Filter by run status.'),
         tool_name: field.optional().describe('Filter to runs that invoked this exact tool name.'),
         model_id: field.optional().describe('Filter by exact model_id string.'),
@@ -702,16 +684,9 @@ export function operations(config) {
               out.note = (out.note ? out.note + ' ' : '') + 'Older server fallback: count reflects remaining runs after after_id, not the unfiltered total.';
             }
           }
-          const grouped = formatGroups(out.groups, {
-            hasCompare: Boolean(normCompare),
-            filterCount: out.count,
-            otherCount: out.other_count,
-            groupLimit: group_limit,
-            groupOffset: group_offset,
-            groupMinRuns: group_min_runs,
-            groupOrder: group_order,
-          });
-          out = { ...out, ...grouped };
+          out = { ...out, ...formatGroups(out.groups, Boolean(normCompare), out.count, out.other_count, {
+            group_limit, group_offset, group_min_runs, group_order,
+          }) };
           if (!rest.diverge && out.divergence === null) delete out.divergence;
           if ((!rest.order || rest.order === 'id' || rest.order === '-id') && rest.limit > 0 && Array.isArray(out.run_ids) &&
               out.run_ids.length === rest.limit && out.count > out.run_ids.length) {
@@ -913,12 +888,12 @@ export function operations(config) {
             run: meta,
             atif: data.atif != null,
             total_steps: totalSteps,
-            ...(failedIndices.size ? { total_failed_steps: failedIndices.size } : {}),
+            total_failed_steps: failedIndices.size || undefined,
             ...(failed_only && failedIndices.size === 0 ? { structured_failures: 0, derived_errors: derivedErrorLines.size } : {}),
             steps: entries.map(x => x.entry),
             steps_truncated: eligibleSteps > entries.length,
             [UNSEEN]: { rows: { steps: eligibleSteps } },
-            ...(replayHint ? { hint: replayHint } : {}),
+            hint: replayHint,
           };
         }
         if (!views.length) throw fail('This run has no steps. Use search to select another run.', { code: 'invalid_step' });
@@ -989,10 +964,7 @@ export function failure(error, validFields) {
     message: error.message,
     hint: next || error.message || hints[status] || 'Check the operation and profile.',
     retryable: error.retryable === true,
-    ...(status ? { status } : {}),
-    ...(detail ? { detail } : {}),
-    ...(namespaces !== undefined ? { namespace_count, namespaces } : {}),
-    ...(available_namespaces !== undefined ? { available_namespaces } : {}),
-    ...(next ? { next } : {}),
+    // Fields that are undefined are not shown.
+    status, detail, namespace_count, namespaces, available_namespaces, next,
   };
 }

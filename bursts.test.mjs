@@ -14,9 +14,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 const until = async done => { while (!done()) await sleep(5); };
 
 // Takes `most` requests at once and refuses the others as MaxQ does. A run's model repeats its ID, so that each
-// answer shows which question it belongs to. `refuse` and `work` may be replaced by a test.
+// answer shows which question it belongs to. `refuse`, `work` and `answer` may be replaced by a test.
 async function api(t, most = Infinity) {
-  const it = { most, refuse: () => {}, work: () => sleep(20), waitMs: 50, active: 0, peak: 0, requests: 0, refused: 0, served: [], forks: [] };
+  const it = { most, refuse: () => {}, work: () => sleep(20), answer: () => {}, waitMs: 50, active: 0, peak: 0, requests: 0, refused: 0, served: [], forks: [] };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://api');
     let text = '';
@@ -40,8 +40,8 @@ async function api(t, most = Infinity) {
     await it.work(id, res);
     res.setHeader('content-type', 'application/json');
     const run = { run_id: body?.run_id ?? id, model_id: 'model-' + id, status: 'Succeeded', step_count: 1, total_tokens: 1 };
-    res.end(JSON.stringify(route === 'record' ? { run, atif: null, steps: [
-      { role: 'User', tokens: [97], timestamp_ns: 1, latency_us: 0, reward: null, tool_calls: [], attributes: {} }] } : run));
+    res.end(JSON.stringify(it.answer({ route, id }) ?? (route === 'record' ? { run, atif: null, steps: [
+      { role: 'User', tokens: [97], timestamp_ns: 1, latency_us: 0, reward: null, tool_calls: [], attributes: {} }] } : run)));
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -130,6 +130,61 @@ test('a slow call holds up only its own place, and waiting calls keep their orde
   assert.ok(late <= 6, order.join());
 });
 
+test('a slow call does not hold up others after a refusal', async t => {
+  const server = await api(t);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  server.work = id => id >= 900 ? held : sleep(5);
+  let refusals = 1;
+  server.refuse = ({ id }) => id < 900 && refusals-- > 0
+    ? { status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: 20 } } : null;
+  const { replay } = await agent(t, server);
+  const slow = [replay(900)];
+  await until(() => server.active === 1);
+  right([await replay(0)]);
+  // Now only the slow call was under way when the server refused one, and the next ones to go are slow too.
+  refusals = 1;
+  const again = replay(1);
+  await until(() => server.refused === 2);
+  slow.push(replay(901), replay(902));
+  right([await again], 1);
+  right(await Promise.all(Array.from({ length: 20 }, (_, i) => replay(2 + i))), 2);
+  await until(() => server.active === 3);
+  release();
+  right(await Promise.all(slow), 900);
+});
+
+test('the limit grows again while answers come', async t => {
+  const server = await api(t, 2);
+  const { replay } = await agent(t, server);
+  right(await Promise.all(Array.from({ length: 20 }, (_, i) => replay(i))));
+  server.most = Infinity;
+  right(await Promise.all(Array.from({ length: 200 }, (_, i) => replay(i))));
+  assert.ok(server.peak >= 10, String(server.peak));
+});
+
+test('each key has a line of its own', async t => {
+  const server = await api(t);
+  server.refuse = ({ id }) => id === '999' ? { status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: 100 } } : null;
+  server.work = () => sleep(200);
+  const [one, other] = [await direct(server, 1), await direct(server)];
+  const refused = one('replay', { run: '999' });
+  await until(() => server.refused > 0);
+  right(await Promise.all(Array.from({ length: 30 }, (_, i) => other('replay', { run: String(i) }))));
+  assert.equal(server.peak, 30);
+  assert.equal((await refused).error, 'busy');
+});
+
+test('waiting calls stand in the order in which they came', async () => {
+  const { oneCall, standIn } = await import('./shared/burst.mjs');
+  const line = [];
+  const calls = [oneCall(() => sleep(20).then(() => standIn(line, { name: 'first' }))), oneCall(() => standIn(line, { name: 'second' }))];
+  await until(() => line.length === 2);
+  assert.deepEqual(line.map(({ name }) => name), ['first', 'second']);
+  while (line.length) line[0].go();
+  await Promise.all(calls);
+});
+
 test('a server that refuses for ever gets few requests, and the error says what to do', async t => {
   const server = await api(t, 0);
   const call = await direct(server, 1.5);
@@ -182,6 +237,79 @@ test('reads are sent again after 503, but not for long when it names no time', a
   assert.deepEqual([indexing.error, indexing.detail, server.requests], ['indexing', '3 of 9 are ready.', 1]);
 });
 
+test('a server that is down says so itself, and soon', async t => {
+  const server = await api(t);
+  server.refuse = () => ({ status: 503, body: { code: 'CLUSTER_UNAVAILABLE', message: 'Unavailable for now.', retry_after_ms: 200 } });
+  const { replay } = await agent(t, server);
+  const said = ({ error, status, detail, retryable }) =>
+    assert.deepEqual([error, status, detail, retryable], ['cluster_unavailable', 503, 'Unavailable for now.', true]);
+  said(await replay(0));
+  assert.ok(server.requests <= 4, String(server.requests));
+  // A burst hears it too. Then the server is back.
+  const burst = await agent(t, server);
+  server.requests = 0;
+  const began = Date.now();
+  (await Promise.all(Array.from({ length: 40 }, (_, i) => burst.replay(i)))).forEach(said);
+  assert.ok(Date.now() - began < 10_000);
+  assert.ok(server.requests <= 90, String(server.requests));
+  server.refuse = () => {};
+  right(await Promise.all(Array.from({ length: 40 }, (_, i) => burst.replay(i))));
+});
+
+test('a call that gave up repeats what the server said', async t => {
+  const server = await api(t);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  server.work = () => held;
+  const call = await direct(server, 1);
+  const slow = call('replay', { run: '0' });
+  await until(() => server.active === 1);
+  server.refuse = () => ({ status: 429, body: { code: 'RATE_LIMITED', message: 'Heavy questions wait.', retry_after_ms: 50 } });
+  const { error, status, detail, hint } = await call('replay', { run: '1' });
+  assert.deepEqual([error, status, detail], ['busy', 429, 'Heavy questions wait.']);
+  assert.match(hint, /fewer calls/);
+  server.refuse = () => ({ status: 503, body: { code: 'UNAVAILABLE', message: 'Down.', retry_after_ms: 70_000 } });
+  const down = await call('replay', { run: '2' });
+  assert.deepEqual([down.error, down.status, down.detail], ['busy', 503, 'Down.']);
+  // Fewer calls would not help here.
+  assert.match(down.hint, /^Call again in \d\d s\.$/);
+  release();
+  assert.ok((await slow).ok);
+});
+
+test('only waiting counts as waiting', async t => {
+  const server = await api(t);
+  const call = await direct(server, 1);
+  // An older server does not know top_errors, so the tool reads the runs itself.
+  const older = ({ route, body }) => route === 'query' && body.query.top_errors
+    ? { status: 400, body: { code: 'INVALID_REQUEST', message: 'unknown field `top_errors`' } } : null;
+  server.answer = ({ route }) => route === 'query' ? { count: 1, run_ids: ['5'], groups: [] } : null;
+  server.work = id => sleep(id === null ? 1300 : 5);
+  let refusals = 1;
+  server.refuse = it => older(it) ?? (it.route === 'record' && refusals-- > 0
+    ? { status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: 50 } } : null);
+  const worked = await call('query', { top_errors: true, limit: 5, history: false, group_limit: 5, group_offset: 0 });
+  assert.ok(worked.ok, JSON.stringify(worked));
+  // Without room for the reads there is no answer, rather than one that looks complete.
+  server.refuse = it => older(it) ?? (it.route === 'record'
+    ? { status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: 70_000 } } : null);
+  const refused = await call('query', { top_errors: true, limit: 5, history: false, group_limit: 5, group_offset: 0 });
+  assert.equal(refused.error, 'busy');
+  assert.match(refused.message, /waited 0 s/);
+});
+
+test('the time for an answer starts after the wait', async t => {
+  const server = await api(t);
+  const { timeout } = AbortSignal;
+  t.mock.method(AbortSignal, 'timeout', () => timeout.call(AbortSignal, 1000));
+  server.refuse = () => server.requests < 2
+    ? { status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: 900 } } : null;
+  server.work = () => sleep(400);
+  right([await (await direct(server))('replay', { run: '0' })]);
+  server.work = () => sleep(1500);
+  assert.equal((await (await direct(server))('replay', { run: '0' })).error, 'timeout');
+});
+
 test('a fork is sent again only when it was surely not done, with the same child ID', async t => {
   const server = await api(t);
   const { call } = await agent(t, server, 'write');
@@ -230,6 +358,27 @@ test('a call that is already cancelled does not join the line', async () => {
   const line = [];
   await assert.rejects(oneCall(() => standIn(line), AbortSignal.abort()), { name: 'AbortError' });
   assert.equal(line.length, 0);
+});
+
+test('a cancelled call stops waiting, but a write under way is finished', async t => {
+  const server = await api(t);
+  server.refuse = () => ({ status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: 20_000 } });
+  const read = new AbortController();
+  const began = Date.now();
+  const waiting = (await direct(server))('replay', { run: '0' }, read.signal);
+  await until(() => server.refused === 1);
+  await sleep(50);
+  read.abort();
+  assert.equal((await waiting).ok, false);
+  assert.ok(Date.now() - began < 5000);
+  server.refuse = () => {};
+  const write = new AbortController();
+  server.work = () => sleep(300);
+  const fork = (await direct(server, 45, 'write'))('fork', { run: '5', step: 0, confirm: true }, write.signal);
+  await until(() => server.forks.length === 1);
+  write.abort();
+  const done = await fork;
+  assert.ok(done.ok, JSON.stringify(done));
 });
 
 test('a cancelled call leaves its place at once', async t => {

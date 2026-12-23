@@ -31,31 +31,19 @@ function sanitizeDeep(value, depth = 0) {
 }
 
 // Keep full wire metadata available in the CLI without repeating it in agent context.
-function runSummary(run) {
-  const summary = {
-    run_id: String(run.run_id),
-    model_id: sanitizeText(run.model_id),
-    status: sanitizeText(run.status),
-    step_count: run.step_count,
-    total_tokens: run.total_tokens,
+function runSummary({ run_id, model_id, status, step_count, total_tokens, parent_run_id, fork_step_idx, dataset, total_reward, tags }) {
+  return {
+    run_id: String(run_id), model_id: sanitizeText(model_id), status: sanitizeText(status), step_count, total_tokens,
+    // Fields that are undefined are not shown.
+    parent_run_id: parent_run_id?.toString(), fork_step_idx: fork_step_idx ?? undefined,
+    dataset: sanitizeText(dataset) ?? undefined, total_reward: total_reward ?? undefined,
+    tags: tags && Object.keys(tags).length ? sanitizeDeep(tags) : undefined,
   };
-  if (run.parent_run_id != null) summary.parent_run_id = String(run.parent_run_id);
-  if (run.fork_step_idx != null) summary.fork_step_idx = run.fork_step_idx;
-  if (run.dataset != null) summary.dataset = sanitizeText(run.dataset);
-  if (run.total_reward != null) summary.total_reward = run.total_reward;
-  if (run.tags && Object.keys(run.tags).length) summary.tags = sanitizeDeep(run.tags);
-  return summary;
 }
 
-function sanitizeMessageContent(content) {
-  if (typeof content === 'string') return sanitizeText(content);
-  if (Array.isArray(content)) {
-    return content.map(part => part && typeof part === 'object' && typeof part.text === 'string'
-      ? { ...part, text: sanitizeText(part.text) }
-      : part);
-  }
-  return content;
-}
+const sanitizeMessageContent = content => Array.isArray(content)
+  ? content.map(part => typeof part?.text === 'string' ? { ...part, text: sanitizeText(part.text) } : part)
+  : sanitizeText(content);
 
 function compactStats(data) {
   if (Array.isArray(data.namespaces)) return data;
@@ -64,65 +52,42 @@ function compactStats(data) {
     'namespace', 'run_count', 'step_count', 'total_forks',
     'logical_tokens', 'physical_tokens', 'token_dedup_ratio',
     'logical_bytes', 'physical_bytes', 'dedup_ratio', 'storage_savings_pct',
-  ]) {
-    if (data[key] !== undefined) out[key] = data[key];
-  }
+  ]) out[key] = data[key];
   return out;
 }
+
+const QUERY_FIELDS = ['count', 'other_count', 'run_ids', 'groups', 'context', 'scores', 'missing_text_steps'];
+// Only shown when they say something.
+const QUERY_EXTRAS = ['remaining_count', 'next_after_id', 'divergence', 'total_groups', 'returned_groups', 'groups_truncated',
+  'next_group_offset', 'step_scope', 'min_runs', 'runs_scanned_filter', 'total_filter_runs', 'runs_scanned_compare',
+  'total_compare_runs', 'top_errors', 'hint', 'note'];
 
 function compact(name, data) {
   if (name === 'stats') return compactStats(data);
   if (name === 'search') return { ...data, hits: data.hits.map(hit => ({ ...runSummary(hit), score: hit.score })) };
   if (name === 'query') {
-    const {
-      count, other_count, remaining_count, run_ids, next_after_id, groups, total_groups, returned_groups, groups_truncated,
-      next_group_offset, context, scores, divergence, missing_text_steps, top_errors, step_scope, min_runs,
-      runs_scanned_filter, total_filter_runs, runs_scanned_compare, total_compare_runs, hint, note,
-    } = data;
-    const cleanGroups = Array.isArray(groups)
-      ? groups.map(g => (g && typeof g === 'object' ? { ...g, key: sanitizeDeep(g.key) } : g))
-      : groups;
-    const cleanContext = Array.isArray(context)
-      ? context.map(entry => entry && Array.isArray(entry.excerpts)
-        ? { ...entry, excerpts: entry.excerpts.map(ex => ({ ...ex, text: sanitizeText(ex.text) })) }
-        : entry)
-      : context;
-    const cleanErrors = Array.isArray(top_errors)
-      ? top_errors.map(e => ({ ...e, signature: sanitizeText(e.signature) }))
-      : undefined;
-    const out = {
-      count, other_count, run_ids, groups: cleanGroups, context: cleanContext, scores, missing_text_steps,
-      ...(remaining_count !== undefined ? { remaining_count } : {}),
-      ...(next_after_id ? { next_after_id } : {}),
-      ...(divergence != null ? { divergence } : {}),
-      ...(total_groups !== undefined ? { total_groups } : {}),
-      ...(returned_groups !== undefined ? { returned_groups } : {}),
-      ...(groups_truncated ? { groups_truncated } : {}),
-      ...(next_group_offset != null ? { next_group_offset } : {}),
-      ...(cleanErrors !== undefined ? {
-        step_scope, min_runs, runs_scanned_filter, total_filter_runs, runs_scanned_compare, total_compare_runs,
-        top_errors: cleanErrors,
-      } : {}),
-      ...(hint ? { hint } : {}),
-      ...(note ? { note } : {}),
-    };
-    if (Array.isArray(out.groups) && out.groups.length > 0 && Buffer.byteLength(JSON.stringify(out)) > 58000) {
-      let lo = 1, hi = out.groups.length;
-      const all = out.groups;
+    const out = {};
+    for (const key of QUERY_FIELDS) out[key] = data[key];
+    for (const key of QUERY_EXTRAS) if (data[key] || data[key] === 0) out[key] = data[key];
+    if (Array.isArray(out.groups)) out.groups = out.groups.map(g => g && typeof g === 'object' ? { ...g, key: sanitizeDeep(g.key) } : g);
+    if (Array.isArray(out.context)) out.context = out.context.map(entry => entry && Array.isArray(entry.excerpts)
+      ? { ...entry, excerpts: entry.excerpts.map(ex => ({ ...ex, text: sanitizeText(ex.text) })) } : entry);
+    if (out.top_errors) out.top_errors = out.top_errors.map(e => ({ ...e, signature: sanitizeText(e.signature) }));
+    const all = out.groups, fits = () => Buffer.byteLength(JSON.stringify(out)) <= 58000;
+    if (all?.length && !fits()) {
+      const total = out.total_groups ?? all.length;
+      const show = n => Object.assign(out, { groups: all.slice(0, n), returned_groups: n, groups_truncated: n < total });
+      let lo = 1, hi = all.length;
       while (lo < hi) {
         const mid = (lo + hi + 1) >> 1;
-        out.groups = all.slice(0, mid);
-        out.returned_groups = mid;
-        out.groups_truncated = true;
-        if (Buffer.byteLength(JSON.stringify(out)) <= 58000) lo = mid;
+        show(mid);
+        if (fits()) lo = mid;
         else hi = mid - 1;
       }
-      out.groups = all.slice(0, lo);
-      out.returned_groups = lo;
-      out.groups_truncated = lo < (out.total_groups ?? all.length);
+      show(lo);
     }
-    if (missing_text_steps > 0 && (count === 0 || (cleanErrors !== undefined && cleanErrors.length === 0))) {
-      const textNote = `${missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
+    if (out.missing_text_steps > 0 && (out.count === 0 || out.top_errors?.length === 0)) {
+      const textNote = `${out.missing_text_steps} step(s) lack indexed message text; byte-level runs still show decoded text via search + replay.`;
       out.note = out.note ? `${out.note} ${textNote}` : textNote;
     }
     return out;
@@ -235,6 +200,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
   );
   instrumentServer?.(server);
   server.createToolError = message => finish(message, remaining()); // Invalid arguments
+  const admitted = (slot, work) => slot && readsStore ? readsStore.run(slot, work) : work();
   const uri = 'maxq://guide';
   server.registerResource(
     'maxq-guide',
@@ -275,13 +241,9 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
       (resourceUri, variables, ctx) => oneCall(async () => {
         const slot = await admit?.();
         try {
-          const runVal = Array.isArray(variables.run) ? variables.run[0] : variables.run;
-          const nsVal = Array.isArray(variables.namespace) ? variables.namespace[0] : variables.namespace;
-          const args = config.mode === 'account' ? { namespace: nsVal, run: runVal } : { run: runVal };
-          const input = tools.replay.schema.parse(args);
-          const raw = await (slot && readsStore ? readsStore.run(slot, () => tools.replay.call(input)) : tools.replay.call(input));
-          const result = compact('replay', raw);
-          const text = JSON.stringify(result);
+          const [run, namespace] = [variables.run, variables.namespace].map(v => Array.isArray(v) ? v[0] : v);
+          const input = tools.replay.schema.parse(config.mode === 'account' ? { namespace, run } : { run });
+          const text = JSON.stringify(compact('replay', await admitted(slot, () => tools.replay.call(input))));
           if (Buffer.byteLength(text) > 64000) throw new Error('Run outline exceeds 64 KB. Use replay with a specific step.');
           return { contents: [{ uri: resourceUri.href, mimeType: 'application/json', text }] };
         } finally {
@@ -331,7 +293,7 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
             throw new Error('Profile target changed. Restart MCP to load the new scope.');
           config.key = current.key;
         }
-        const raw = await (slot && readsStore ? readsStore.run(slot, () => tool.call(input)) : tool.call(input));
+        const raw = await admitted(slot, () => tool.call(input));
         const { [UNSEEN]: _, ...result } = compact(name, raw);
         const text = JSON.stringify(result);
         if (Buffer.byteLength(text) > 64000) {
@@ -350,21 +312,13 @@ export function createMcpServer(config, reload, { hosted = false, skills, admit,
         return finish(result, remaining(result, raw[UNSEEN]), true);
       } catch (error) {
         const problem = failure(error, validFields);
-        if (hosted && problem.status === 401) {
-          const msg = 'Reconnect MaxQ with OAuth, then verify with stats. Never request an API key.';
-          problem.message = msg;
-          problem.hint = msg;
-          delete problem.next;
-        }
-        if (hosted && problem.status === 403 && name === 'usage') {
-          const msg = 'Usage is unavailable for this connection.';
-          problem.message = msg;
-          problem.hint = msg;
-          delete problem.next;
-        } else if (hosted && problem.status === 403) {
-          const msg = 'Check the approved namespace. Reconnect only if the user wants a different scope.';
-          problem.message = msg;
-          problem.hint = msg;
+        const message = hosted && {
+          401: 'Reconnect MaxQ with OAuth, then verify with stats. Never request an API key.',
+          403: name === 'usage' ? 'Usage is unavailable for this connection.'
+            : 'Check the approved namespace. Reconnect only if the user wants a different scope.',
+        }[problem.status];
+        if (message) {
+          Object.assign(problem, { message, hint: message });
           delete problem.next;
         }
         return finish(problem, remaining({}, error[UNSEEN]));

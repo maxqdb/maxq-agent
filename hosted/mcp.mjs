@@ -10,6 +10,7 @@ import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 // bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
 // Calls above these limits wait. In the line for a slot each takes about 0.2 MB, or 0.4 MB with the largest
 // arguments, so it has room for the 128 calls that one connection may send at once and some of others.
+// A call that waits for the API or for bytes gives up its slot meanwhile and counts as waiting.
 const hostedLimits = {
   calls: 32, callsPerGrant: 8, waiting: 160, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
 };
@@ -17,7 +18,7 @@ const hostedReads = new AsyncLocalStorage();
 
 function toolGate(limits) {
   let calls = 0, held = 0;
-  const perGrant = new Map(), line = [], forBytes = [];
+  const perGrant = new Map(), line = [], forBytes = [], parked = [];
   const running = grant => perGrant.get(grant) ?? 0;
   const free = grant => calls < limits.calls && running(grant) < limits.callsPerGrant;
   function enter(grant) {
@@ -33,17 +34,33 @@ function toolGate(limits) {
     enter(first.grant);
     first.go();
   }
+  function leave(grant) {
+    calls--;
+    const left = running(grant) - 1;
+    if (left) perGrant.set(grant, left);
+    else perGrant.delete(grant);
+    next();
+  }
   return async grant => {
-    if (free(grant)) enter(grant);
-    else {
-      if (line.length >= limits.waiting || line.filter(entry => entry.grant === grant).length >= limits.waitingPerGrant)
-        throw tooBusy(line.length);
-      await standIn(line, { grant });
-    }
-    let reserved = 0, others;
+    const turn = async () => free(grant) ? enter(grant) : standIn(line, { grant });
+    const waiting = free(grant) ? parked : [...parked, ...line.map(entry => entry.grant)];
+    // Only the caller's own calls are named. What others do is not its business.
+    const own = waiting.filter(other => other === grant).length;
+    if (waiting.length >= limits.waiting || own >= limits.waitingPerGrant) throw tooBusy(own);
+    await turn();
+    let inside = true, reserved = 0, others;
     const drop = () => {
       held -= reserved;
       reserved = 0;
+    };
+    // Others use the slot during the wait. Afterwards the call stands in line for one again, at its old position.
+    const park = async wait => {
+      inside = false;
+      parked.push(grant);
+      leave(grant);
+      try { await wait(); } finally { parked.splice(parked.indexOf(grant), 1); }
+      await turn();
+      inside = true;
     };
     return {
       limit: limits.responseBytes,
@@ -64,17 +81,14 @@ function toolGate(limits) {
           try { return await hostedReads.run(this, work); }
           catch (error) { if (!others) throw error; }
           drop();
-          if (held) await standIn(forBytes);
+          if (held) await park(() => standIn(forBytes));
         }
       },
+      park,
       release() {
-        calls--;
         drop();
         forBytes[0]?.go();
-        const left = running(grant) - 1;
-        if (left) perGrant.set(grant, left);
-        else perGrant.delete(grant);
-        next();
+        if (inside) leave(grant);
       },
     };
   };
