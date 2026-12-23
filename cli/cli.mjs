@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { reference, schemas } from '../shared/discovery.mjs';
+import { ask } from './ask.mjs';
 import { scripts, suggestions } from './completion.mjs';
+import { oneCall } from '../shared/burst.mjs';
 import { UNSEEN, operations, remaining } from '../shared/operations.mjs';
 import { profiles, run } from '../shared/profile.mjs';
 
@@ -26,6 +28,22 @@ function discover(profile, command, args) {
   return null;
 }
 
+// The server may have tools that this package does not know.
+async function unknown(config, tools, command, words) {
+  let names = Object.keys(tools), reason = '';
+  if (config.mode !== 'audit') {
+    try {
+      const more = await ask(config, command, words, 'maxq-agent <profile>');
+      if (more === undefined) return;
+      names = [...names, ...more ?? []];
+    } catch (error) {
+      if (!error.unlisted) throw error;
+      reason = ' The server could not be asked for more: ' + error.message;
+    }
+  }
+  throw Object.assign(new Error('Available operations: schema, ' + names.join(', ') + '.' + reason), { code: 'unknown_operation' });
+}
+
 await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (config, command, args, help) => {
   const tools = operations(config);
   if (command === 'skill' && !args.length) {
@@ -34,14 +52,12 @@ await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (con
   }
   if (['help', '--help', '-h', 'schema'].includes(command)) {
     const [name] = args;
-    if (args.length > 1 || (name && !Object.hasOwn(tools, name)))
-      throw Object.assign(new Error('Choose one of ' + Object.keys(tools).join(', ')), { code: 'unknown_operation' });
+    if (args.length > 1 || (name && !Object.hasOwn(tools, name))) return unknown(config, tools, 'help', args);
     if (name) return schemas(tools)[name];
     if (command === 'schema') return schemas(tools);
     return { mode: config.mode, operations: Object.fromEntries(Object.entries(tools).map(([key, t]) => [key, t.title])) };
   }
-  if (!Object.hasOwn(tools, command)) throw Object.assign(
-    new Error('Available operations: schema, ' + Object.keys(tools).join(', ')), { code: 'unknown_operation' });
+  if (!Object.hasOwn(tools, command)) return unknown(config, tools, command, args);
   if (args.length > 1) throw new Error(help.invoke);
   // stdout stays pure JSON. The line follows it, or the error, on stderr.
   let line = remaining();
@@ -53,7 +69,7 @@ await run('maxq-agent', '<profile> <schema|operation> [JSON object]', async (con
   let parsed;
   try { parsed = tool.schema.parse(input); }
   catch (error) { throw Object.assign(error, { validFields: Object.keys(tool.schema.shape) }); }
-  const result = await tool.call(parsed);
+  const result = await oneCall(() => tool.call(parsed));
   line = remaining(result, result[UNSEEN]);
   return result;
 }, undefined, {

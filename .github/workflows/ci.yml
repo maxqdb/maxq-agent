@@ -18,7 +18,6 @@ jobs:
           node-version: ${{ matrix.version }}
       - run: node -e "if (require('./package.json').private !== true) process.exit(1)"
       - run: npm ci --ignore-scripts
-      - run: npm run generate && git diff --exit-code -- skills
       - run: npm test
       - run: npm run build
       - run: |

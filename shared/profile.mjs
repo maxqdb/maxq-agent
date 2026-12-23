@@ -2,11 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { listTools, preparing, toolNames } from './ask.mjs';
 import { failure, operations, settings, targetSettings } from './operations.mjs';
 
-let executable;
+let executable = 'maxq-agent';
 export const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const usage = (message, code = 'usage') => Object.assign(new Error(message), { code });
+const environment = 'Use profile env with MAXQ_URL, MAXQ_API_KEY, MAXQ_MODE (read, write or audit) and MAXQ_NAMESPACE.';
 const directory = join(homedir(), '.config', 'maxq');
 function validName(profile) {
   return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile) && !['env', 'connect', 'help', 'skill', 'version'].includes(profile);
@@ -116,9 +118,24 @@ async function connect(args, entry, help) {
     if (!reuse) unlinkSync(file);
     throw error;
   }
-  return { profile, tools: Object.keys(tools), codex: Boolean(register), reused: reuse };
+  const list = mode === 'audit' ? null : await listTools(config, true).catch(() => preparing());
+  return { profile, tools: toolNames(tools, list), codex: Boolean(register), reused: reuse };
 }
 
+// The target of a saved profile, or of the variables of the profile env.
+export function open(profile) {
+  const env = process.env;
+  if (profile === 'env') {
+    const needed = ['MAXQ_URL', 'MAXQ_API_KEY', ...(env.MAXQ_MODE === 'audit' ? [] : ['MAXQ_NAMESPACE'])];
+    const missing = needed.filter(key => !env[key]);
+    if (missing.length) throw usage('Set ' + missing.join(', ') + '. ' + environment, 'missing_environment');
+  }
+  const config = profile === 'env' ? settings.parse({
+    url: env.MAXQ_URL, key: env.MAXQ_API_KEY, namespace: env.MAXQ_NAMESPACE, mode: env.MAXQ_MODE || 'read',
+  }) : loadProfile(filename(profile));
+  const reload = profile === 'env' ? undefined : () => loadProfile(filename(profile));
+  return { config, reload };
+}
 
 export async function run(name, invoke, callback, entry, extra = {}, discover) {
   executable = name;
@@ -126,7 +143,7 @@ export async function run(name, invoke, callback, entry, extra = {}, discover) {
     connect: name + ' connect <profile> <origin> <read|write|audit> [corpus]' + (entry ? ' [codex]' : ''),
     renew: name + ' <profile> renew',
     invoke: name + ' ' + invoke,
-    environment: 'Use profile env with MAXQ_URL, MAXQ_API_KEY, MAXQ_MODE (read, write or audit) and MAXQ_NAMESPACE.',
+    environment,
     ...extra, version,
   };
   async function main([profile, command, ...args]) {
@@ -142,16 +159,7 @@ export async function run(name, invoke, callback, entry, extra = {}, discover) {
       if (args.length || profile === 'env') throw new Error(help.renew);
       return renew(profile);
     }
-    const env = process.env;
-    if (profile === 'env') {
-      const needed = ['MAXQ_URL', 'MAXQ_API_KEY', ...(env.MAXQ_MODE === 'audit' ? [] : ['MAXQ_NAMESPACE'])];
-      const missing = needed.filter(key => !env[key]);
-      if (missing.length) throw usage('Set ' + missing.join(', ') + '. ' + help.environment, 'missing_environment');
-    }
-    const config = profile === 'env' ? settings.parse({
-      url: env.MAXQ_URL, key: env.MAXQ_API_KEY, namespace: env.MAXQ_NAMESPACE, mode: env.MAXQ_MODE || 'read',
-    }) : loadProfile(filename(profile));
-    const reload = profile === 'env' ? undefined : () => loadProfile(filename(profile));
+    const { config, reload } = open(profile);
     return callback(config, command, args, help, reload);
   }
   try {

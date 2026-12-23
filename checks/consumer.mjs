@@ -17,11 +17,13 @@ const server = createServer((req, res) => {
   assert.equal(req.headers.authorization, 'Bearer example');
   req.resume();
   const route = req.url.split('?')[0].split('/').pop();
+  if (route === 'ask') return res.writeHead(404).end();
   const data = {
     stats: { namespace: 'training', run_count: 1 },
     search: { hits: [run] },
     query: { run_ids: [], count: 1 },
     record: { run, steps: [{ role: 'Assistant', tokens: [65], tool_calls: [] }] },
+    history: { part: 0 }, // No imported runs.
   };
   assert.ok(Object.hasOwn(data, route));
   res.end(JSON.stringify(data[route]));

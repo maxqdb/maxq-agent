@@ -3,13 +3,16 @@ import { startServer } from './integration/fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { reference } from './shared/discovery.mjs';
+import { operations } from './shared/operations.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
@@ -59,7 +62,7 @@ async function mcp(env, era = 'auto') {
 }
 
 for (const [mode, names] of Object.entries(expected)) {
-  test(mode + ' exposes matching operations in both clients (2026-07-28 + 2025-11-25 + Skills)', async () => {
+  test(mode + ' exposes matching operations in both clients (2026-07-28 + 2025-11-25 + Skills)', async t => {
     const env = { MAXQ_URL: 'http://127.0.0.1:1', MAXQ_MODE: mode, MAXQ_API_KEY: randomUUID() };
     if (mode !== 'audit') env.MAXQ_NAMESPACE = 'sample';
     const schema = cli(env, 'env', 'schema');
@@ -72,8 +75,12 @@ for (const [mode, names] of Object.entries(expected)) {
     const scoped = cli(env, 'env', 'skill').stdout;
     assert.equal(scoped, skill + '\n' + reference([mode]));
     assert.ok(!scoped.includes(env.MAXQ_API_KEY));
+    // An older server, which says 404 for the list of its tools. It answers nothing else.
+    const older = createServer((req, res) => req.url.startsWith('/v1/s3/ask') ? res.writeHead(404).end() : req.destroy()).listen(0, '127.0.0.1');
+    await once(older, 'listening');
+    t.after(() => { older.closeAllConnections(); older.close(); });
     for (const era of ['auto', 'legacy']) {
-      const { client, call } = await mcp(env, era);
+      const { client, call } = await mcp({ ...env, MAXQ_URL: 'http://127.0.0.1:' + older.address().port }, era);
       try {
         assert.match(client.getInstructions(), mode === 'audit' ? /tenant audit/ : /namespace "sample"/);
         const listRes = await client.listTools();
@@ -110,6 +117,31 @@ for (const [mode, names] of Object.entries(expected)) {
   });
 }
 
+test('a count of 0 says what this server may not know', async t => {
+  const bodies = [];
+  const server = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    bodies.push(text && JSON.parse(text));
+    res.end(JSON.stringify({ hits: [], count: 0, other_count: 0, run_ids: [], groups: [], part: 0 }));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { search, query } = operations({ url: 'http://127.0.0.1:' + server.address().port, key: 'k', mode: 'read', namespace: 'sample' });
+  // Servers refuse this status in a search, so its schema does not offer it.
+  assert.throws(() => search.schema.parse({ status: 'unknown' }), /Running.*Succeeded.*Failed.*Cancelled/s);
+  for (const tool of [search, query])
+    assert.doesNotMatch(tool.description + JSON.stringify(z.toJSONSchema(tool.schema, { io: 'input' })), /Unknown|apparent_failure/);
+  const hint = async args => (await query.call(query.schema.parse({ ...args, history: false }))).hint;
+  assert.match(await hint({ filter: { field: ['status', 'eq', 'unknown'] } }), /may not know status Unknown and count such runs as Succeeded\. .*proves nothing/);
+  assert.equal(bodies[0].query.filter.field[2], 'Unknown');
+  const step = { step: { field: ['apparent_failure', 'eq', true] } };
+  assert.match(await hint({ filter: step }), /may not know apparent_failure.*traceback.*proves nothing/);
+  assert.match(await hint({ filter: { field: ['status', 'eq', 'Failed'] }, compare: step, group: 'step.apparent_failure' }),
+    /In compare: .*may not know.*In group.*may not know/);
+  assert.equal(await hint({ filter: { field: ['status', 'eq', 'canceled'] } }), undefined);
+});
+
 test('the CLI explains itself without a profile', () => {
   for (const flag of ['help', '--help', '-h']) assert.ok(cli({}, flag).json.invoke);
   for (const flag of ['version', '--version', '-v']) assert.match(cli({}, flag).json.version, /^\d+\.\d+\.\d+$/);
@@ -124,6 +156,7 @@ test('CLI and MCP return the same scoped stats over HTTP', async t => {
   const requests = [];
   const stats = { namespace: 'lab/sample', run_count: 7 };
   const server = createServer((req, res) => {
+    if (req.url.startsWith('/v1/s3/ask')) return res.writeHead(404).end();
     requests.push([req.method, req.url, req.headers.authorization === 'Bearer ' + key]);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(stats));
@@ -145,10 +178,6 @@ test('CLI and MCP return the same scoped stats over HTTP', async t => {
   t.after(() => client.close());
   assert.deepEqual(await call('stats'), { error: false, data: stats, line: 'tokens remaining: 0' });
   assert.deepEqual(requests, Array(2).fill(['GET', '/v1/namespaces/lab%2Fsample/stats', true]));
-});
-
-test('bundled operation reference follows the tool schemas', () => {
-  assert.equal(readFileSync(join(root, 'skills/maxq/references/operations.md'), 'utf8'), reference());
 });
 
 test('profile discovery and shell completion stay local', t => {
