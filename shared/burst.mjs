@@ -32,6 +32,7 @@ export function tooBusy(others, wait = 5000) {
 export function standIn(line, more) {
   const { ticket, until, signal } = thisCall();
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const leave = (settle, value) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);

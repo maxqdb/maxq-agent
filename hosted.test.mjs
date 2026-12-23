@@ -63,6 +63,7 @@ async function stubApi(t) {
     res.setHeader('content-type', 'application/json');
     route(req, res);
   }).listen(0, '127.0.0.1');
+  server.keepAliveTimeout = 0; // See below
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   return { url: 'http://127.0.0.1:' + server.address().port, routes };
@@ -92,6 +93,8 @@ async function hostedServer(t, { clock, posthogToken, posthogHost, patience, lim
   async function start() {
     const hosted = createHosted(options);
     const http = hosted.app.listen(port, '127.0.0.1');
+    // By default an idle connection is closed after 5 s. On a busy machine the client may use it in that very moment.
+    http.keepAliveTimeout = 0;
     const bridge = hosted.bridge.listen(socket);
     await Promise.all([once(http, 'listening'), once(bridge, 'listening')]);
     let closed = false;
@@ -368,7 +371,7 @@ test('tool calls cannot fan out or buffer unbounded data', async t => {
   }
 
   // Calls in flight share 5 MB of response bytes. While one call holds about 3.9 MB, another
-  // call's 3 MB read fails fast instead of waiting.
+  // call's 3 MB read lets go of its bytes and waits. Here it gives up soon.
   const large = recordBody(3.9 * 2 ** 20), three = recordBody(3 * 2 ** 20);
   let finish, sent;
   const finished = new Promise(resolve => { finish = resolve; });
@@ -450,6 +453,27 @@ test('calls above the hosted limits wait in line for their turn', async t => {
   for (const finish of held.values()) finish();
   for (const result of await Promise.all([...long, ...short, next])) assert.ok(!result.isError);
   assert.ok(!served.includes('400'));
+});
+
+test('hosted calls that read much data at once wait for each other', async t => {
+  const h = await hostedServer(t);
+  const client = await h.mcp('192.0.2.70', (await h.connect('192.0.2.70')).access_token);
+  const large = String(recordBody(1.5 * 2 ** 20));
+  let requests = 0, active = 0, most = 0;
+  h.api.routes['/v1/s3/record'] = async (req, res) => {
+    requests++;
+    most = Math.max(most, ++active);
+    res.once('close', () => active--);
+    // All 8 arrive before the first answer, and only 3 of the answers fit.
+    for (let i = 0; active < 8 && requests <= 8 && i < 400; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    res.end(large.replace('"run_id":"7"', `"run_id":"${new URL(req.url, 'http://api').searchParams.get('run_id')}"`));
+  };
+  const results = await Promise.all(Array.from({ length: 24 }, (_, i) =>
+    client.callTool({ name: 'replay', arguments: { run: String(i), step: 0 } })));
+  results.forEach((result, i) => assert.equal(result.structuredContent?.run.run_id, String(i), result.content[0].text));
+  assert.equal(most, 8);
+  t.diagnostic(`${requests} requests for 24 calls`);
+  assert.ok(requests > 24 && requests <= 24 * 3, String(requests));
 });
 
 test('the hosted line has an end', async t => {

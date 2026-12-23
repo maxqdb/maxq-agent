@@ -8,16 +8,16 @@ import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 // One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
 // 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
 // bytes they hold at once are capped. A call keeps its slot and bytes until it returns.
-// Calls above the first two limits wait in a line, where each takes about 0.2 MB, or 0.4 MB with the
-// largest arguments. So one connection may send 128 calls at once, and two may do so at the same time.
+// Calls above these limits wait. In the line for a slot each takes about 0.2 MB, or 0.4 MB with the largest
+// arguments, so it has room for the 128 calls that one connection may send at once and some of others.
 const hostedLimits = {
-  calls: 32, callsPerGrant: 8, waiting: 240, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
+  calls: 32, callsPerGrant: 8, waiting: 160, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
 };
 const hostedReads = new AsyncLocalStorage();
 
 function toolGate(limits) {
   let calls = 0, held = 0;
-  const perGrant = new Map(), line = [];
+  const perGrant = new Map(), line = [], forBytes = [];
   const running = grant => perGrant.get(grant) ?? 0;
   const free = grant => calls < limits.calls && running(grant) < limits.callsPerGrant;
   function enter(grant) {
@@ -40,19 +40,37 @@ function toolGate(limits) {
         throw tooBusy(line.length);
       await standIn(line, { grant });
     }
-    let reserved = 0;
+    let reserved = 0, others;
+    const drop = () => {
+      held -= reserved;
+      reserved = 0;
+    };
     return {
       limit: limits.responseBytes,
       take(bytes) {
-        if (held + bytes > limits.heldBytes) return false;
+        if (held + bytes > limits.heldBytes) {
+          others = held > reserved;
+          return false;
+        }
         held += bytes;
         reserved += bytes;
         return true;
       },
+      // Runs a call that only reads. When the bytes of others leave no room, it lets go of its own, waits until
+      // another call returns, and reads again. So two calls never wait for each other.
+      async run(work) {
+        for (;;) {
+          others = false;
+          try { return await hostedReads.run(this, work); }
+          catch (error) { if (!others) throw error; }
+          drop();
+          if (held) await standIn(forBytes);
+        }
+      },
       release() {
         calls--;
-        held -= reserved;
-        reserved = 0;
+        drop();
+        forBytes[0]?.go();
         const left = running(grant) - 1;
         if (left) perGrant.set(grant, left);
         else perGrant.delete(grant);
@@ -165,7 +183,7 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer, 
       skills,
       admit,
       patience,
-      readsStore: hostedReads,
+      readsStore: { run: (slot, work) => slot.run(work) },
       customTools: config.mode === 'account' ? accountTools(config) : undefined,
       instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,
     });

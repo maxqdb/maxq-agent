@@ -1,11 +1,13 @@
 // An agent sends many calls at once to a server that takes only a few. The calls wait instead of failing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
@@ -202,6 +204,32 @@ test('a fork is sent again only when it was surely not done, with the same child
   const never = await (await direct(server, 0.5, 'write'))('fork', fork);
   assert.deepEqual([never.error, never.retryable], ['busy', false]);
   assert.match(never.message, /changed nothing/);
+});
+
+test('the CLI waits too, and tells how long', async t => {
+  const server = await api(t);
+  const run = promisify(execFile);
+  const cli = () => run(process.execPath, [join(import.meta.dirname, 'cli/cli.mjs'), 'env', 'replay', '{"run":"5"}'],
+    { env: { PATH: process.env.PATH, MAXQ_URL: server.url, MAXQ_API_KEY: randomUUID(), MAXQ_NAMESPACE: 'sample' } });
+  const refusal = wait => ({ status: 429, body: { code: 'RATE_LIMITED', message: 'x', retry_after_ms: wait } });
+  server.refuse = () => server.requests < 2 ? refusal(1000) : null;
+  assert.equal(JSON.parse((await cli()).stdout).run.run_id, '5');
+  server.requests = 0;
+  server.refuse = () => refusal(server.requests < 2 ? 1000 : 70_000);
+  await assert.rejects(cli(), error => {
+    const { error: code, message, hint } = JSON.parse(error.stderr.split('\n')[0]);
+    assert.equal(code, 'busy');
+    assert.match(message, /This one waited [1-9]\d* s/);
+    assert.match(hint, /^Call again in \d\d s/);
+    return true;
+  });
+});
+
+test('a call that is already cancelled does not join the line', async () => {
+  const { oneCall, standIn } = await import('./shared/burst.mjs');
+  const line = [];
+  await assert.rejects(oneCall(() => standIn(line), AbortSignal.abort()), { name: 'AbortError' });
+  assert.equal(line.length, 0);
 });
 
 test('a cancelled call leaves its place at once', async t => {
