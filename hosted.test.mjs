@@ -400,7 +400,7 @@ test('calls above the hosted limits wait in line for their turn', async t => {
   // This protocol version cancels a call by closing its request.
   const third = await h.mcp('192.0.2.52', (await h.connect('192.0.2.52')).access_token, { versionNegotiation: { mode: 'auto' } });
   const active = new Map(), most = new Map(), served = [];
-  let work = () => new Promise(resolve => setTimeout(resolve, 5));
+  let work;
   h.api.routes['/v1/s3/record'] = async (req, res) => {
     const id = new URL(req.url, 'http://api').searchParams.get('run_id');
     const key = req.headers.authorization;
@@ -415,7 +415,14 @@ test('calls above the hosted limits wait in line for their turn', async t => {
   const reached = async done => { while (!done()) await new Promise(resolve => setTimeout(resolve, 5)); };
 
   // 128 at once: 8 are under way at a time, and each call gets its own answer.
-  const results = await Promise.all(Array.from({ length: 128 }, (_, i) => replay(client, i)));
+  let start;
+  const started = new Promise(resolve => { start = resolve; });
+  work = () => started;
+  const burst = Array.from({ length: 128 }, (_, i) => replay(client, i));
+  await reached(() => served.length === 8);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  start();
+  const results = await Promise.all(burst);
   results.forEach((result, i) => assert.equal(result.structuredContent?.run.run_id, String(i), result.content[0].text));
   assert.ok(Math.max(...most.values()) <= 8, String([...most.values()]));
 
