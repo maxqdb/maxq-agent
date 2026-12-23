@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createHostedMcpHandler } from './hosted/mcp.mjs';
+import { oneCall } from './shared/burst.mjs';
 import { UNSEEN, operations, remaining } from './shared/operations.mjs';
 import { step } from './integration/records.mjs';
 
@@ -19,13 +20,15 @@ const importedRuns = [0, 1, 2, 3, 4].map(i =>
   makeRun(`20000000-0000-4000-8000-00000000000${i}`, i < 2 ? 'Failed' : 'Succeeded', 'imported text'));
 
 // Answers as maxq-server does. `requests` lists what arrived, `store` holds the runs of each collection.
-// `failures` replaces the answer of a path, or of its imported or recorded side alone.
+// `failures` replaces the answer of a path, or of its imported or recorded side alone, up to `times` times.
 async function setup(t, namespaces) {
   const requests = [];
   const failures = new Map();
   const missing = { status: 404, body: { code: 'NOT_FOUND', message: 'not found' } };
   const summary = run => ({ run_id: run.id, model_id: 'm', status: run.status, step_count: 1, total_tokens: 1, tokenizer, tags: run.tags ?? {} });
   const api = (path, args) => {
+    if (path === 'control/namespaces') return { namespaces: Object.keys(namespaces).map(namespace => ({ namespace })) };
+    if (path === 's3/ask') return missing; // A server without tools of its own.
     const store = namespaces[args.prefix];
     const history = args.history === true || args.history === 'true';
     const runs = history ? store.imported : store.recorded;
@@ -57,9 +60,11 @@ async function setup(t, namespaces) {
     const url = new URL(req.url, 'http://api');
     const path = url.pathname.replace('/v1/', '');
     const args = text ? JSON.parse(text) : Object.fromEntries(url.searchParams);
-    requests.push({ path, args, key: req.headers.authorization });
+    if (path !== 's3/ask') requests.push({ path, args, key: req.headers.authorization });
     const side = path + (args.history === true || args.history === 'true' ? ' imported' : ' recorded');
-    const reply = failures.get(side) ?? failures.get(path) ?? api(path, args);
+    const from = failures.has(side) ? side : path;
+    const reply = failures.get(from) ?? api(path, args);
+    if (reply.times && !--reply.times) failures.delete(from);
     if (reply.delay) await new Promise(done => setTimeout(done, reply.delay));
     res.writeHead(reply.status ?? 200).end(JSON.stringify(reply.body ?? (reply.delay ? api(path, args) : reply)));
   }).listen(0, '127.0.0.1');
@@ -403,4 +408,70 @@ test('hosted calls share lookups for one key and namespace only', async t => {
   await call('live');
   assert.deepEqual(api.requests.filter(r => r.path === 's3/import/history' && r.args.prefix !== 'mixed').map(r => r.key).sort(),
     ['Bearer one', 'Bearer one', 'Bearer two']);
+});
+
+const refused = times => ({ status: 429, body: { code: 'RATE_LIMITED', message: 'no', retry_after_ms: 20 }, times });
+
+test('a lookup that is refused for a moment changes no answer', async t => {
+  const { call, failures, requests } = await local(t, recordedRuns, []);
+  const want = [await call('query'), await call('query', none)];
+  const other = await local(t, recordedRuns, []);
+  other.failures.set('s3/import/history', refused(3));
+  assert.deepEqual(await Promise.all([other.call('query'), other.call('query', none)]), want);
+  other.failures.set('s3/import/history', refused(1));
+  assert.deepEqual(await other.call('query', none), want[1]);
+  assert.equal(other.failures.size, 0);
+  assert.ok(requests.length <= 6 && !failures.size);
+});
+
+test('a caller that cancels does not end the lookup for the others', async t => {
+  const { url, failures, requests } = await setup(t, { sample: { recorded: [], imported: importedRuns } });
+  const { query } = operations({ url, key: 'cancel', mode: 'read', namespace: 'sample' });
+  failures.set('s3/import/history', { delay: 300 });
+  const first = new AbortController();
+  const ask = signal => oneCall(() => query.call(query.schema.parse({})), signal);
+  const gone = assert.rejects(ask(first.signal));
+  const others = Array.from({ length: 5 }, () => ask());
+  setTimeout(() => first.abort(new Error('cancelled')), 100);
+  for (const answer of await Promise.all(others)) assert.deepEqual([answer.imported.count, answer.recorded], [5, undefined]);
+  await gone;
+  assert.equal(requests.filter(r => r.path === 's3/import/history').length, 1);
+});
+
+test('an empty answer beside a failed one is an error', async t => {
+  const { raw, cli, failures } = await local(t, recordedRuns, importedRuns);
+  const failed = { filter: { field: ['status', 'eq', 'Failed'] } };
+  failures.set('s3/query imported', broken);
+  for (const args of [failed, { ...failed, limit: 0 }]) {
+    const result = await raw('query', args);
+    assert.equal(result.isError, true);
+    const { error, retryable, next } = read(result);
+    assert.deepEqual([error, retryable], ['oops', true]);
+    assert.match(next, /^Only the recorded runs answered, and none matches\./);
+  }
+  assert.equal((await cli('query', failed)).error, 'oops');
+  assert.equal(read(await raw('query')).recorded.count, 3);
+});
+
+test('of two answers the one that fits is kept, and the advice for the other one works', async t => {
+  const big = run => ({ ...run, tags: { note: 'x'.repeat(30_000) } });
+  // Nothing recorded matches, and the imported runs alone are too large.
+  const one = await local(t, recordedRuns, importedRuns.map(big));
+  const empty = await one.raw('search', { status: 'Failed', limit: 3 });
+  assert.deepEqual([empty.isError, read(empty).recorded?.hits.length], [undefined, 0]);
+  importedRuns.forEach(run => one.store.imported.push({ ...big(run), id: run.id.replace(/^2/, '3'), status: 'Failed' }));
+  const refusal = await one.raw('search', { status: 'Failed' });
+  assert.deepEqual([refusal.isError, read(refusal).error], [true, 'too_large']);
+  // Something recorded matches: the advice names the smaller limit too.
+  const { recorded, imported } = await one.call('search');
+  assert.deepEqual([recorded.hits.length, imported.error], [3, 'too_large']);
+  assert.match(imported.next, /history=true.*Lower limit/);
+  // The recorded runs are too large, the imported ones fit.
+  const two = await local(t, recordedRuns.map(big), importedRuns);
+  const page = await two.call('search');
+  assert.deepEqual([page.imported.hits.length, page.recorded.error], [5, 'too_large']);
+  assert.match(page.recorded.next, /history=false.*Lower limit/);
+  // A side that failed is no answer.
+  one.failures.set('s3/record/search recorded', broken);
+  assert.equal((await one.raw('search')).isError, true);
 });

@@ -10,6 +10,10 @@ const thisCall = (signal, seconds = 45) => calls.getStore() ?? { ticket: tickets
 // All requests of `work` share one place in the order and one waiting time.
 export const oneCall = (work, signal, seconds) => calls.run(thisCall(signal, seconds), work);
 
+// For work that other calls wait for too: it keeps the place of this call, but does not end with it.
+export const forOthers = (work, seconds = 45) =>
+  calls.run({ ...thisCall(), signal: undefined, waited: 0, patience: seconds * 1000 }, work);
+
 // A write is sent again only after a 429, which promises that nothing was done.
 export const asWrite = work => calls.run({ ...thisCall(), write: true }, work);
 

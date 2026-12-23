@@ -169,14 +169,16 @@ test('a server without the tools changes nothing', async t => {
   }
 });
 
-test('a list that comes late replaces the older tools, which still answer', async t => {
+const early = ['schema', 'sql', 'explain', 'read'];
+
+test('a list that comes late replaces the first tools, and the older ones still answer', async t => {
   let ready = false, broken = 0;
   const api = await stub(t, { list: (res, url) => !broken++ ? res.writeHead(200).write('{') && setTimeout(() => res.destroy(), 20) : ready ? res.end(JSON.stringify(list(url)))
     : refuse(res, 503, 'INDEXING', 'Being prepared: 3 of 9.', { retry_after_ms: 50 }) });
   const { names, changes, call } = await mcp(t, api);
-  assert.equal((await names())[0], 'stats');
-  const early = await maxq(api, 'paint', 'red');
-  assert.deepEqual([early.status, early.stderr], [1, 'Being prepared: 3 of 9.\ntokens remaining: 0\n']);
+  assert.deepEqual(await names(), early);
+  const soon = await maxq(api, 'paint', 'red');
+  assert.deepEqual([soon.status, soon.stderr], [1, 'Being prepared: 3 of 9.\ntokens remaining: 0\n']);
   ready = true;
   await until(() => changes.length);
   assert.deepEqual(changes[0].map(tool => tool.name), ['paint', 'mix', 'palette']);
@@ -208,11 +210,70 @@ test('a server that does not answer cannot hold up the start', async t => {
   const api = await stub(t, { list: (res, url) => waiting.push(() => res.end(JSON.stringify(list(url)))) });
   const started = Date.now();
   const { names, changes } = await mcp(t, api);
-  assert.equal((await names())[0], 'stats');
+  assert.deepEqual(await names(), early);
   assert.ok(Date.now() - started < 15_000);
   waiting.forEach(answer => answer());
   await until(() => changes.length);
   assert.equal(changes[0][0].name, 'paint');
+});
+
+test('a refused or slow list never brings the older tools', async t => {
+  // Refused for a moment: the start waits for the list itself.
+  let refusals = 3;
+  const busy = await stub(t, { list: (res, url) => refusals-- > 0
+    ? refuse(res, 429, 'RATE_LIMITED', 'no', { retry_after_ms: 100 }) : res.end(JSON.stringify(list(url))) });
+  const { client } = await mcp(t, busy);
+  assert.equal(client.getInstructions(), 'How to use the invented tools.');
+
+  // After 12 s: tools that the package knows, with a word about it, until the list is there.
+  const real = url => ({ instructions: 'Real.', tools: [{ name: 'sql', description: 'Real.',
+    inputSchema: schema({ query: text, save_to: text, more: text }, ['query']) }] });
+  const slow = await stub(t, { list: (res, url) => setTimeout(() => res.end(JSON.stringify(real(url))), 12_000), call: res => lines(res) });
+  slow.env.MAXQ_MODE = 'write';
+  const late = await mcp(t, slow);
+  assert.deepEqual(await late.names(), [...early, 'fork']);
+  assert.match(late.client.getInstructions(), /not described its tools yet: It may still be preparing.*\nBranching/);
+  const [answer] = (await late.call('sql', { query: 'SELECT 1', save_to: 'a.csv' })).content;
+  assert.match(answer.text, /^Saved 2 rows/);
+  assert.deepEqual(slow.seen.calls[0].args, { query: 'SELECT 1' });
+  await until(() => late.changes.length);
+  assert.deepEqual(late.changes[0].map(tool => [tool.name, tool.description === 'Real.']), [['sql', true], ['fork', false]]);
+
+  // Refused for good: the reason stands beside the tools.
+  const denied = await mcp(t, await stub(t, { list: res => refuse(res, 401, 'UNAUTHENTICATED', 'no') }));
+  assert.deepEqual(await denied.names(), early);
+  assert.match(denied.client.getInstructions(), /yet: Key expired, revoked or invalid/);
+
+  // Only a server that says 404 gets the older tools, also when it says so late.
+  const old = await stub(t, { list: res => setTimeout(() => res.writeHead(404).end(), 6000) });
+  const older = await mcp(t, old);
+  assert.deepEqual(await older.names(), early);
+  await until(() => older.changes.length);
+  assert.deepEqual(older.changes[0].map(tool => tool.name), ['stats', 'search', 'query', 'replay', 'model_input']);
+  assert.equal((await older.call('stats')).structuredContent.run_count, 1);
+});
+
+test('connect, the guide and the inputs name the tools that are there', async t => {
+  const api = await stub(t);
+  const { client } = await mcp(t, api);
+  const guide = async (client, uri = 'maxq://guide') => (await client.readResource({ uri })).contents[0].text;
+  assert.match(await guide(client), /^Tools: paint, mix, palette\.$/m);
+  const inputs = await guide(client, 'maxq://operations');
+  assert.match(inputs, /^## paint\n[^]*- `colour` \(string, required\) The colour\./m);
+  for (const text of [await guide(client), inputs]) assert.doesNotMatch(text, /stats|model_input|older server/);
+  assert.match(await guide(client), /^## Fork$/m);
+  const connect = async (name, mode = 'read') => {
+    const { stdout, stderr } = await run(api, 'cli/cli.mjs', 'connect', name, api.env.MAXQ_URL, mode, 'sample');
+    assert.equal(stderr, '');
+    return JSON.parse(stdout).tools;
+  };
+  assert.deepEqual(await connect('one'), ['paint', 'mix', 'palette']);
+  assert.deepEqual(await connect('two', 'write'), ['paint', 'mix', 'palette', 'fork']);
+  api.on.list = res => refuse(res, 500, 'OOPS', 'no');
+  assert.deepEqual(await connect('three'), early);
+  api.on.list = res => res.writeHead(404).end();
+  assert.deepEqual(await connect('four'), ['stats', 'search', 'query', 'replay', 'model_input']);
+  assert.match(await guide((await mcp(t, api)).client), /`stats`/);
 });
 
 const lines = res => { for (const row of rows) res.write(row + '\n'); res.end(); };
@@ -369,6 +430,17 @@ test('hosted MCP offers the tools without files, for each key on its own', async
   assert.equal(api.seen.calls.at(-1).search, '?prefix=only');
   api.on.namespaces = ['x', 'y'];
   assert.equal((await names(await connect({ mode: 'account', key: 'c' })))[0], 'stats');
+
+  // While the server refuses or is slow, tools that the package knows. After a 404, the older ones.
+  api.on.namespaces = undefined;
+  for (const [key, config, more] of [['d', { mode: 'read', namespace: 'sample' }, []], ['e', { mode: 'account' }, ['usage']]]) {
+    api.on.list = res => refuse(res, 500, 'OOPS', 'no');
+    assert.deepEqual(await names(await connect({ key, ...config })), [...early, ...more]);
+    api.on.list = () => {};
+    assert.deepEqual(await names(await connect({ key, ...config })), [...early, ...more]);
+    api.on.list = res => res.writeHead(404).end();
+    assert.equal((await names(await connect({ key, ...config })))[0], 'stats');
+  }
 
   // One handler, two keys that call their namespace the same.
   let key = 'first';

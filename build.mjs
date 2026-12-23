@@ -24,8 +24,8 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     for (const path of ['shared/ask.mjs', 'shared/burst.mjs', 'shared/discovery.mjs', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       const text = readFileSync(join(root, path), 'utf8');
-      // Comments stay in the repository.
-      writeFileSync(join(dir, path), path.endsWith('.mjs') ? text.replace(/^ *\/\/.*\n/gm, '') : text);
+      // Comments and indentation stay in the repository. No template literal here has more than one line.
+      writeFileSync(join(dir, path), path.endsWith('.mjs') ? text.replace(/^ *\/\/.*\n|^ +|^\n/gm, '') : text);
     }
     execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', dist], { cwd: dir, stdio: 'inherit' });
   } finally {

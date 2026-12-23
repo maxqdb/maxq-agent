@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { listTools, preparing, toolNames } from './ask.mjs';
 import { failure, operations, settings, targetSettings } from './operations.mjs';
 
 let executable = 'maxq-agent';
@@ -117,7 +118,8 @@ async function connect(args, entry, help) {
     if (!reuse) unlinkSync(file);
     throw error;
   }
-  return { profile, tools: Object.keys(tools), codex: Boolean(register), reused: reuse };
+  const list = mode === 'audit' ? null : await listTools(config, true).catch(() => preparing());
+  return { profile, tools: toolNames(tools, list), codex: Boolean(register), reused: reuse };
 }
 
 // The target of a saved profile, or of the variables of the profile env.

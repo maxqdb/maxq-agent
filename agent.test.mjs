@@ -3,11 +3,13 @@ import { startServer } from './integration/fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { reference } from './shared/discovery.mjs';
+import { operations } from './shared/operations.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/client';
@@ -59,7 +61,7 @@ async function mcp(env, era = 'auto') {
 }
 
 for (const [mode, names] of Object.entries(expected)) {
-  test(mode + ' exposes matching operations in both clients (2026-07-28 + 2025-11-25 + Skills)', async () => {
+  test(mode + ' exposes matching operations in both clients (2026-07-28 + 2025-11-25 + Skills)', async t => {
     const env = { MAXQ_URL: 'http://127.0.0.1:1', MAXQ_MODE: mode, MAXQ_API_KEY: randomUUID() };
     if (mode !== 'audit') env.MAXQ_NAMESPACE = 'sample';
     const schema = cli(env, 'env', 'schema');
@@ -72,8 +74,12 @@ for (const [mode, names] of Object.entries(expected)) {
     const scoped = cli(env, 'env', 'skill').stdout;
     assert.equal(scoped, skill + '\n' + reference([mode]));
     assert.ok(!scoped.includes(env.MAXQ_API_KEY));
+    // An older server, which says 404 for the list of its tools. It answers nothing else.
+    const older = createServer((req, res) => req.url.startsWith('/v1/s3/ask') ? res.writeHead(404).end() : req.destroy()).listen(0, '127.0.0.1');
+    await once(older, 'listening');
+    t.after(() => { older.closeAllConnections(); older.close(); });
     for (const era of ['auto', 'legacy']) {
-      const { client, call } = await mcp(env, era);
+      const { client, call } = await mcp({ ...env, MAXQ_URL: 'http://127.0.0.1:' + older.address().port }, era);
       try {
         assert.match(client.getInstructions(), mode === 'audit' ? /tenant audit/ : /namespace "sample"/);
         const listRes = await client.listTools();
@@ -109,6 +115,26 @@ for (const [mode, names] of Object.entries(expected)) {
     }
   });
 }
+
+test('runs without an outcome and failures that only the text shows can be asked for', async t => {
+  const bodies = [];
+  const server = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    bodies.push(text && JSON.parse(text));
+    res.end(JSON.stringify({ hits: [], count: 0, run_ids: [], groups: [], part: 0 }));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { search, query } = operations({ url: 'http://127.0.0.1:' + server.address().port, key: 'k', mode: 'read', namespace: 'sample' });
+  await search.call(search.schema.parse({ status: 'unknown', history: false }));
+  assert.equal(bodies[0].status, 'Unknown');
+  const filter = { all: [{ field: ['status', 'eq', 'unknown'] }, { step: { field: ['apparent_failure', 'eq', true] } }] };
+  const { hint } = await query.call(query.schema.parse({ filter, history: false }));
+  assert.equal(hint, undefined);
+  assert.equal(bodies[1].query.filter.all[0].field[2], 'Unknown');
+  assert.match(query.description, /Cancelled,Unknown\).*apparent_failure/);
+});
 
 test('the CLI explains itself without a profile', () => {
   for (const flag of ['help', '--help', '-h']) assert.ok(cli({}, flag).json.invoke);

@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { listTools } from '../shared/ask.mjs';
+import { listTools, preparing } from '../shared/ask.mjs';
 import { standIn, tooBusy } from '../shared/burst.mjs';
-import { UNSEEN, operations, namespaceId, request } from '../shared/operations.mjs';
-import { createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
+import { UNSEEN, fail, operations, namespaceId, request } from '../shared/operations.mjs';
+import { ROUTING, RULES, createMcpServer, loadBundledSkills } from '../mcp/server.mjs';
 
 // One hosted process serves every tenant within a 256 MB memory limit, and parsing a record takes
 // 10 to 30 times its JSON size. Tool calls therefore share a fixed number of slots, and the API
@@ -18,6 +18,35 @@ const hostedLimits = {
   calls: 32, callsPerGrant: 8, waiting: 160, waitingPerGrant: 120, responseBytes: 4 * 2 ** 20, heldBytes: 5 * 2 ** 20,
 };
 const hostedReads = new AsyncLocalStorage();
+
+// Reads a response up to `limit` bytes. `take` says whether there is room for more in all.
+async function readBounded(response, limit, take) {
+  const tooLarge = bytes => fail(`MaxQ returned more than ${limit / 2 ** 20} MB, the hosted read limit.`, {
+    [UNSEEN]: { bytes, more: true }, code: 'too_large', next: 'This data is too large to read over hosted MCP. Do not retry the same call.',
+  });
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > limit) {
+    await response.body?.cancel().catch(() => {});
+    throw tooLarge(declared);
+  }
+  const chunks = [];
+  let size = 0;
+  try {
+    // Leaving the loop early cancels the stream.
+    for await (const chunk of response.body ?? []) {
+      size += chunk.byteLength;
+      if (size > limit) throw tooLarge(size);
+      if (!take(chunk.byteLength)) throw fail('MaxQ is reading too much data for other calls right now.', {
+        code: 'busy', retryable: true, next: 'Retry in a few seconds.',
+      });
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error.code === 'too_large' || error.code === 'busy') throw error;
+    return ''; // The caller reports a failed response.
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
 
 function toolGate(limits) {
   let calls = 0, held = 0;
@@ -70,8 +99,7 @@ function toolGate(limits) {
       inside = true;
     };
     return {
-      limit: limits.responseBytes,
-      take(bytes) {
+      read: response => readBounded(response, limits.responseBytes, bytes => {
         if (held + bytes > limits.heldBytes) {
           others = held > reserved;
           return false;
@@ -79,7 +107,7 @@ function toolGate(limits) {
         held += bytes;
         reserved += bytes;
         return true;
-      },
+      }),
       // Runs a call that only reads. When the bytes of others leave no room, it lets go of its own, waits until
       // another call returns, and reads again. So two calls never wait for each other.
       async run(work) {
@@ -193,17 +221,21 @@ function accountTools(config) {
   return tools;
 }
 
+// Reads outside a tool call have no slot, so only their size is bounded.
+const outside = (config, limit) => ({ ...config, reads: () => ({ read: response => readBounded(response, limit, () => true) }) });
+
 // What the server offers for the one namespace of a connection: { ask, namespace }, or {} to stay with the older tools.
 // An account with several namespaces has no single list of columns and values, so it stays with them too.
-async function findTools(config) {
+async function findTools(config, entry) {
   let { namespace } = config;
   if (!namespace) {
-    const slot = { limit: hostedLimits.responseBytes, take: () => true };
-    const { namespaces } = await request({ ...config, reads: () => slot }, 'control/namespaces');
+    const { namespaces } = await request(outside(config, hostedLimits.responseBytes), 'control/namespaces');
     if (namespaces.length !== 1) return {};
     ({ namespace } = namespaces[0]);
   }
-  const ask = await listTools({ ...config, namespace });
+  // Serves while the server prepares its list. Only a server without one gets the older tools.
+  if (!entry.known) entry.found = { ask: preparing(), namespace };
+  const ask = await listTools(outside({ ...config, namespace }, 2 ** 16));
   return ask ? { ask, namespace } : {};
 }
 
@@ -215,8 +247,8 @@ function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2
     const id = createHash('sha256').update(JSON.stringify([config.url, config.key, config.namespace])).digest('base64');
     let entry = cache.get(id);
     if (!entry || entry.until < Date.now()) {
-      const fresh = { found: entry?.found ?? {}, until: Date.now() + keepMs };
-      fresh.loading = findTools(config).then(found => { fresh.found = found; },
+      const fresh = { found: entry?.found ?? {}, known: entry?.known, until: Date.now() + keepMs };
+      fresh.loading = findTools(config, fresh).then(found => Object.assign(fresh, { found, known: true }),
         () => { fresh.until = Date.now() + retryMs; }); // Keeps what was there before.
       entry = fresh;
       cache.delete(id);
@@ -224,10 +256,17 @@ function toolCache({ entries = 500, keepMs = 300_000, retryMs = 5000, waitMs = 2
       if (cache.size > entries) cache.delete(cache.keys().next().value);
     }
     // What was found before serves until the new answer is there.
-    if (!entry.found.ask) await Promise.race([entry.loading, sleep(waitMs, undefined, { ref: false })]);
+    if (!entry.known) await Promise.race([entry.loading, sleep(waitMs, undefined, { ref: false })]);
     return entry.found;
   };
 }
+
+const accountAbout = [
+  'MaxQ hosted trajectory store MCP server (read-only across all projects in your account).',
+  'Namespaces: pass namespace directly when known (never call stats as a warm-up). Call stats with no arguments only to discover namespaces; ask if ambiguous.',
+  'Routing: usage (cumulative counters); stats (live namespace dedup/scale or discovery); ' + ROUTING,
+  RULES,
+];
 
 export async function createHostedMcpHandler(resolveConfig, { instrumentServer, patience, limits } = {}) {
   const skills = await loadBundledSkills();
@@ -246,7 +285,7 @@ export async function createHostedMcpHandler(resolveConfig, { instrumentServer, 
       readsStore: { run: (slot, work) => slot.run(work) },
       ask,
       askConfig: { ...config, namespace },
-      customTools: config.mode === 'account' ? accountTools(config) : undefined,
+      ...(config.mode === 'account' ? { customTools: accountTools(config), about: accountAbout } : {}),
       instrumentServer: instrumentServer ? server => instrumentServer(server, ctx) : undefined,
     });
   });

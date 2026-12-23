@@ -11,7 +11,7 @@ Read the steps before attributing a failure. Group statistics describe associati
 
 ## With the server's own tools
 
-If your MaxQ tools include `sql`, use them. Their descriptions come from the server and are complete, so this guide adds nothing to them. In a shell, run `maxq help` once, then for example `maxq sql "SELECT ..."` and `maxq sql "SELECT ..." --save-to runs.csv`. If `maxq` answers `unsupported`, continue below.
+If your MaxQ tools include `sql`, use them. Their descriptions come from the server and are complete, so this guide adds nothing to them. In a shell, run `maxq help` once, then for example `maxq sql "SELECT ..."` and `maxq sql "SELECT ..." --save-to runs.csv`. If `maxq` answers `unsupported`, the server is older.
 
 An error says what would have been right: correct the call. If runs are still being prepared, wait a moment and send the same call again.
 
