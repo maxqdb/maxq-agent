@@ -24,8 +24,8 @@ for (const name of targets.length ? targets : Object.keys(files)) {
     for (const path of ['shared/ask.mjs', 'shared/burst.mjs', 'shared/discovery.mjs', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       const text = readFileSync(join(root, path), 'utf8');
-      // Comments, indentation and line breaks inside brackets stay in the repository. No template literal here has more than one line.
-      const short = text => text.replace(/^ *\/\/.*\n|^ +|^\n| \/\/ .*/gm, '').replace(/(?<=[,{([])\n|,?\n(?=[})\]])/g, '');
+      // Comments, indentation and line breaks inside brackets or after a semicolon stay in the repository. No template literal here has more than one line.
+      const short = text => text.replace(/^ *\/\/.*\n|^ +|^\n| \/\/ .*/gm, '').replace(/(?<=[,;{([])\n|,?\n(?=[})\]])/g, '');
       writeFileSync(join(dir, path), path.endsWith('.mjs') ? short(text) : text);
     }
     execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', dist], { cwd: dir, stdio: 'inherit' });

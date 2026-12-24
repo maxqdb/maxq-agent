@@ -131,7 +131,7 @@ test('a count of 0 says what this server may not know', async t => {
   assert.equal(search.schema.parse({ status: 'unknown' }).status, 'Unknown');
   for (const tool of [search, query]) {
     const text = tool.description + JSON.stringify(z.toJSONSchema(tool.schema, { io: 'input' }));
-    assert.match(text, /Unknown/);
+    assert.match(text, /Unknown = no known outcome, found by neither Failed nor Succeeded/);
     assert.doesNotMatch(text, /apparent_failure/);
   }
   const hint = async args => (await query.call(query.schema.parse({ ...args, history: false }))).hint;
@@ -231,6 +231,51 @@ const bin = process.env.MAXQ_SERVER_BIN;
 const skip = bin ? false : 'set MAXQ_SERVER_BIN to a maxq-server binary to run the server contract';
 if (!bin && process.env.MAXQ_REQUIRE_SERVER === '1')
   test('server contract requires MAXQ_SERVER_BIN', () => assert.fail('MAXQ_SERVER_BIN is not set'));
+
+test('a run that nobody judged is no success and no failure', { skip }, async t => {
+  const server = await startServer(t);
+  const ns = 'outcomes';
+  const ends = [['01a27700-0000-7000-8000-0000000000b1', 'Succeeded'], ['01a27700-0000-7000-8000-0000000000b2', 'Failed'],
+    ['01a27700-0000-7000-8000-0000000000b3', 'Unknown']];
+  for (const [id, end] of ends) await record(server, ns, id, [step('User', 'go'), step('ToolResult', 'Error: disk is full')],
+    end === 'Unknown' ? { status: 'Succeeded', tags: { 'maxq.outcome': 'unknown' } } : { status: end });
+  const env = { MAXQ_URL: server.url, MAXQ_API_KEY: server.key, MAXQ_NAMESPACE: ns, MAXQ_MODE: 'read' };
+  const { client, call } = await mcp(env);
+  t.after(() => client.close());
+  const viaCli = async (name, args) => {
+    const { status, json } = cli(env, 'env', name, JSON.stringify(args));
+    assert.equal(status, 0, JSON.stringify(json));
+    return json;
+  };
+  const viaMcp = async (name, args) => {
+    const { error, data } = await call(name, args);
+    assert.equal(error, false, JSON.stringify(data));
+    return data;
+  };
+  const is = end => ({ field: ['status', 'eq', end] });
+  for (const via of [viaCli, viaMcp]) {
+    assert.deepEqual((await via('search', {})).hits.map(h => [h.run_id, h.status]).sort(), ends);
+    const { groups } = await via('query', { group: 'status', limit: 0 });
+    assert.deepEqual(groups.map(g => [g.key, g.stats.runs]).sort(), [['Failed', 1], ['Succeeded', 1], ['Unknown', 1]]);
+    for (const [id, end] of ends) {
+      assert.deepEqual((await via('search', { status: end })).hits.map(h => h.run_id), [id]);
+      assert.deepEqual((await via('query', { filter: is(end) })).run_ids, [id]);
+      for (const args of [{}, { step: 0 }, { failed_only: true }])
+        assert.equal((await via('replay', { run: id, ...args })).run.status, end);
+    }
+    const errors = await via('query', { filter: is('Failed'), compare: is('Succeeded'), top_errors: true, error_min_runs: 1 });
+    assert.deepEqual([errors.count, errors.other_count], [1, 1]);
+  }
+  for (const [id, end] of ends) {
+    const { contents } = await client.readResource({ uri: 'maxq://runs/' + id });
+    assert.equal(JSON.parse(contents[0].text).run.status, end);
+  }
+});
+
+test('the guides say what a search for failed runs leaves out', () => {
+  for (const file of ['skills/maxq/SKILL.md', 'cli/README.md'])
+    assert.match(readFileSync(join(root, file), 'utf8'), /`Unknown`[^]{0,200}some may have failed/, file);
+});
 
 test('every operation works against maxq-server', { skip }, async t => {
   const server = await startServer(t);

@@ -45,6 +45,8 @@ maxq-agent lab stats
 maxq-agent lab search '{"status":"Failed","limit":5}'
 ```
 
+A run with status `Unknown` has no known outcome. A search for `Failed` leaves it out, but some may have failed: search for `Unknown` too.
+
 Copy a run ID from the results and replace `RUN_ID` below to print the step outline, then the first step.
 
 ```sh
