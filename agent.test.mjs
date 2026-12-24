@@ -128,10 +128,12 @@ test('a count of 0 says what this server may not know', async t => {
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   const { search, query } = operations({ url: 'http://127.0.0.1:' + server.address().port, key: 'k', mode: 'read', namespace: 'sample' });
-  // Servers refuse this status in a search, so its schema does not offer it.
-  assert.throws(() => search.schema.parse({ status: 'unknown' }), /Running.*Succeeded.*Failed.*Cancelled/s);
-  for (const tool of [search, query])
-    assert.doesNotMatch(tool.description + JSON.stringify(z.toJSONSchema(tool.schema, { io: 'input' })), /Unknown|apparent_failure/);
+  assert.equal(search.schema.parse({ status: 'unknown' }).status, 'Unknown');
+  for (const tool of [search, query]) {
+    const text = tool.description + JSON.stringify(z.toJSONSchema(tool.schema, { io: 'input' }));
+    assert.match(text, /Unknown/);
+    assert.doesNotMatch(text, /apparent_failure/);
+  }
   const hint = async args => (await query.call(query.schema.parse({ ...args, history: false }))).hint;
   assert.match(await hint({ filter: { field: ['status', 'eq', 'unknown'] } }), /may not know status Unknown and count such runs as Succeeded\. .*proves nothing/);
   assert.equal(bodies[0].query.filter.field[2], 'Unknown');

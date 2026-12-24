@@ -7,6 +7,8 @@ A run is a sequence of steps, each with a role, text or token IDs, optional rewa
 
 Results end with `tokens remaining: X`, the estimated tokens left out of that answer (`0` = complete, `+` = at least), not your own budget.
 
+A run with status `Unknown` has no known outcome: it neither succeeded nor failed.
+
 Read the steps before attributing a failure. Group statistics describe association, not causation.
 
 ## With the server's own tools

@@ -14,6 +14,9 @@ import { step } from './integration/records.mjs';
 
 const root = import.meta.dirname;
 const tokenizer = { name: 'utf8-bytes', vocab_size: 256, chat_template_hash: null, tokenizer_hash: 'ab' };
+// What the server tells of a run whose outcome nobody knows: a closed status, and this tag.
+const noOutcome = { 'maxq.outcome': 'unknown' };
+const ended = run => run.status !== 'Running' && run.tags?.['maxq.outcome'] === 'unknown' ? 'Unknown' : run.status;
 const makeRun = (id, status, text) => ({ id, status, text });
 const recordedRuns = [1, 2, 3].map(i => makeRun(`01a27700-0000-7000-8000-00000000000${i}`, 'Succeeded', 'recorded text'));
 const importedRuns = [0, 1, 2, 3, 4].map(i =>
@@ -40,7 +43,8 @@ async function setup(t, namespaces) {
       return run ? { run: summary(run), atif, steps: [step('ToolResult', run.text)] } : missing;
     }
     if (path === 's3/record/search') {
-      const hits = runs.filter(r => !args.status || r.status === args.status).map(r => ({ ...summary(r), score: 1 }));
+      const hits = runs.filter(r => (!args.status || (store.older ? r.status : ended(r)) === args.status) &&
+        Object.entries(args.tags ?? {}).every(([k, v]) => r.tags?.[k] === v)).map(r => ({ ...summary(r), score: 1 }));
       return { hits: hits.slice(args.offset, args.offset + args.limit) };
     }
     assert.equal(path, 's3/query');
@@ -90,7 +94,7 @@ async function local(t, recorded, imported) {
   const call = async (name, args) => read(await raw(name, args));
   const cli = (name, args = {}) => new Promise(done => execFile(process.execPath,
     [join(root, 'cli/cli.mjs'), 'env', name, JSON.stringify(args)], { env }, (_error, out, err) => done(JSON.parse(out || err.split('\n')[0]))));
-  return { ...api, store, raw, call, cli };
+  return { ...api, client, store, raw, call, cli };
 }
 
 test('only imported runs: the first call of each tool finds them', async t => {
@@ -478,4 +482,64 @@ test('of two answers the one that fits is kept, and the advice for the other one
   // A side that failed is no answer.
   one.failures.set('s3/record/search recorded', broken);
   assert.equal((await one.raw('search')).isError, true);
+});
+
+const mixed = history => [['Succeeded'], ['Succeeded', noOutcome], ['Failed'], ['Cancelled', noOutcome], ['Running', noOutcome],
+  ['Succeeded', { 'maxq.outcome': 'other' }]].map(([status, tags], i) =>
+  ({ ...makeRun(`${history ? 2 : 1}0000000-0000-4000-8000-00000000000${i}`, status, 'text'), tags }));
+const outcomes = ['Succeeded', 'Unknown', 'Failed', 'Unknown', 'Running', 'Succeeded'];
+
+test('a run whose outcome nobody knows is shown as Unknown', async t => {
+  const { client, call, cli, store } = await local(t, mixed(false), mixed(true));
+  for (const via of [call, cli]) {
+    for (const [side, runs] of Object.entries(store)) {
+      const history = side === 'imported';
+      assert.deepEqual((await via('search'))[side].hits.map(h => h.status), outcomes);
+      assert.deepEqual((await via('search', { history })).hits.map(h => h.status), outcomes);
+      for (const [i, { id }] of runs.entries()) {
+        const shown = [await via('replay', { run: id, history }), await via('replay', { run: id, history, step: 0 })];
+        assert.deepEqual(shown.map(x => x.run.status), [outcomes[i], outcomes[i]]);
+      }
+    }
+    // The tag stays visible.
+    assert.deepEqual((await via('search', { history: false })).hits[1].tags, noOutcome);
+  }
+  const { contents } = await client.readResource({ uri: 'maxq://runs/' + store.recorded[1].id });
+  assert.equal(JSON.parse(contents[0].text).run.status, 'Unknown');
+});
+
+test('search finds runs by the outcome that it shows, also on an older server', async t => {
+  for (const older of [false, true]) {
+    const { call, cli, store } = await local(t, mixed(false), mixed(true));
+    store.older = older;
+    for (const via of [call, cli]) for (const history of [false, true]) for (const status of ['Unknown', 'Succeeded', 'Failed', 'Cancelled', 'Running']) {
+      const runs = history ? store.imported : store.recorded;
+      const wanted = runs.filter((_, i) => outcomes[i] === status).map(r => r.id);
+      const page = await via('search', { status: status.toLowerCase(), history });
+      assert.deepEqual([page.hits.map(h => h.run_id), page.next_offset], [wanted, null], `${status}, older: ${older}`);
+      assert.ok(page.hits.every(h => h.status === status));
+      // Page by page: none is missing, none comes twice.
+      const found = [];
+      for (let offset = 0; offset !== null;) {
+        const next = await via('search', { status, history, limit: 1, offset });
+        found.push(...next.hits.map(h => h.run_id));
+        offset = next.next_offset;
+      }
+      assert.deepEqual(found, wanted);
+      // What the server could not leave out itself is said.
+      const extra = older && ['Succeeded', 'Cancelled'].includes(status);
+      if (extra) assert.match(page.note, /^1 run.*another outcome.*next_offset/);
+      else if (status !== 'Unknown') assert.equal('note' in page, false);
+    }
+    const none = await call('search', { status: 'Unknown', tags: { 'maxq.outcome': 'other' }, history: false });
+    assert.deepEqual(none.hits, []);
+  }
+});
+
+test('an empty page of an older server is no empty answer', async t => {
+  const { call, store, failures } = await local(t, mixed(false).slice(1), mixed(true));
+  store.older = true;
+  failures.set('s3/record/search imported', broken);
+  const { recorded, imported } = await call('search', { status: 'Succeeded', limit: 1 });
+  assert.deepEqual([recorded.hits, recorded.next_offset, imported.error], [[], 1, 'oops']);
 });
