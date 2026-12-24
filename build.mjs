@@ -18,14 +18,15 @@ for (const name of targets.length ? targets : Object.keys(files)) {
   const dir = mkdtempSync(join(tmpdir(), 'maxq-pack-'));
   try {
     const manifest = JSON.parse(readFileSync(join(root, name, 'package.json'), 'utf8'));
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, version }, null, 2) + '\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, version }));
     copyFileSync(join(root, name, 'README.md'), join(dir, 'README.md'));
     copyFileSync(join(root, 'LICENSE'), join(dir, 'LICENSE'));
     for (const path of ['shared/ask.mjs', 'shared/burst.mjs', 'shared/discovery.mjs', 'shared/profile.mjs', 'shared/operations.mjs', 'skills/maxq/SKILL.md', ...files[name]]) {
       mkdirSync(join(dir, path, '..'), { recursive: true });
       const text = readFileSync(join(root, path), 'utf8');
-      // Comments and indentation stay in the repository. No template literal here has more than one line.
-      writeFileSync(join(dir, path), path.endsWith('.mjs') ? text.replace(/^ *\/\/.*\n|^ +|^\n/gm, '') : text);
+      // Comments, indentation and line breaks inside brackets stay in the repository. No template literal here has more than one line.
+      const short = text => text.replace(/^ *\/\/.*\n|^ +|^\n| \/\/ .*/gm, '').replace(/(?<=[,{([])\n|,?\n(?=[})\]])/g, '');
+      writeFileSync(join(dir, path), path.endsWith('.mjs') ? short(text) : text);
     }
     execFileSync('npm', ['pack', '--ignore-scripts', '--silent', '--pack-destination', dist], { cwd: dir, stdio: 'inherit' });
   } finally {
