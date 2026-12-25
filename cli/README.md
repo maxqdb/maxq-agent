@@ -4,12 +4,10 @@ Search failed runs, inspect individual steps, or count outcomes from the termina
 
 ## Install
 
-Build and install from the repository root with Node.js 22.22.2+, 24.15+, or 26+.
+Install with Node.js 22.22.2+, 24.15+, or 26+.
 
 ```sh
-npm ci --ignore-scripts
-npm run build -- cli
-npm install -g --ignore-scripts ./dist/maxqdb-cli-0.2.0.tgz
+npm install -g --ignore-scripts @maxqdb/cli
 ```
 
 This installs two commands. `maxq` asks the tools that some servers describe themselves. `maxq-agent` manages profiles and has operations that work with every server.
