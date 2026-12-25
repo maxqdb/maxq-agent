@@ -191,7 +191,7 @@ test('hosted MCP through dashboard consent, refresh and revocation', async t => 
       [step('User', namespace), step('Assistant', 'ok')], { status: 'Succeeded', total_reward: 1 });
   }
   const totals = await project('usage');
-  assert.deepEqual(Object.keys(totals).sort(), ['counters', 'namespace', 'period']);
+  assert.deepEqual(Object.keys(totals).sort(), ['counters', 'namespace', 'period', 'tokens_remaining', 'tokens_remaining_line']);
   assert.equal(totals.period, 'cumulative');
   assert.equal(totals.namespace, null);
   assert.equal(totals.counters.runs_created, 2);
