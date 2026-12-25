@@ -14,12 +14,10 @@ Use [local stdio](#local) for clients without OAuth, `fork` writes, or tenant `a
 
 ## Local
 
-Build and install `@maxqdb/mcp` from the repository root with Node.js 22.22.2+, 24.15+, or 26+.
+Install `@maxqdb/mcp` with Node.js 22.22.2+, 24.15+, or 26+.
 
 ```sh
-npm ci --ignore-scripts
-npm run build -- mcp
-npm install -g --ignore-scripts ./dist/maxqdb-mcp-0.2.0.tgz
+npm install -g --ignore-scripts @maxqdb/mcp
 command -v maxq-mcp
 ```
 
